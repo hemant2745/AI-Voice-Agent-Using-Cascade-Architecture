@@ -20,9 +20,6 @@
     "role": "pre_counselling",
     "purpose": "initial_course_inquiry_qualification",
     "auto_close_on_not_interested": true,
-    "enable_post_call_summary_llm": true,
-    "student_name": "Shubham",
-    "course_name": "MBA",
-    "assigned_counselor_name": "Priya Verma"
+    "enable_post_call_summary_llm": true
   }
 }

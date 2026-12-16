@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from config.settings import BASE_DIR, Settings
-from engine import load_agent_profile_from_file
+from engine import apply_context_to_settings, load_agent_profile_from_file, load_context_file
 import main as app_main
 
 
@@ -81,21 +81,27 @@ def test_cli_resolves_creator_club_aliases_and_banner(tmp_path: Path) -> None:
     ):
         args = app_main._parse_args(argv)
         loaded = app_main._resolve_cli_agent_profile(args, base_settings=base)
+        ctx_file = load_context_file(
+            "context_creator_club_sample.json",
+            context_fields=loaded.profile.context_fields,
+            base_dir=BASE_DIR,
+        )
+        loaded_settings = apply_context_to_settings(loaded.settings, ctx_file)
         assert loaded.profile.agent_id == "sara_creator_club"
         assert (
             app_main._resolve_agent_mode_label(
-                loaded.settings.agent_name, loaded.settings.agent_runtime_metadata
+                loaded_settings.agent_name, loaded_settings.agent_runtime_metadata
             )
             == "Creator Club"
         )
         assert (
             app_main._format_banner_title(
-                loaded.settings.agent_name, loaded.settings.agent_runtime_metadata
+                loaded_settings.agent_name, loaded_settings.agent_runtime_metadata
             )
             == "COLLEGE VIDYA - SARA (CREATOR CLUB)"
         )
         ctx = app_main._build_general_mode_runtime_context(
-            loaded.settings.agent_runtime_metadata
+            loaded_settings.agent_runtime_metadata
         )
         assert "Agent Role: creator_club" in ctx
         assert "Student Name: Aarav Sharma" in ctx
@@ -112,7 +118,13 @@ def test_creator_club_latency_optimizations(tmp_path: Path) -> None:
         base_settings=base,
         base_dir=BASE_DIR,
     )
-    meta = loaded.settings.agent_runtime_metadata
+    ctx_file = load_context_file(
+        "context_creator_club_sample.json",
+        context_fields=loaded.profile.context_fields,
+        base_dir=BASE_DIR,
+    )
+    settings_with_ctx = apply_context_to_settings(loaded.settings, ctx_file)
+    meta = settings_with_ctx.agent_runtime_metadata
     assert isinstance(meta.get("opening_greeting"), str)
     assert "Aarav Sharma" in meta["opening_greeting"]
     assert meta.get("student_name") == "Aarav Sharma"

@@ -18,8 +18,10 @@ from engine import (
     ConversationEngine,
     PostAdmissionContextAdapter,
     PreCounsellingAdapter,
+    apply_context_to_settings,
     load_agent_profile,
     load_agent_profile_from_file,
+    load_context_file,
 )
 from llm import (
     FallbackLLMRouter,
@@ -394,23 +396,23 @@ def test_pre_counselling_prompt_enforces_introduction_person_confirmation_and_br
 
     # 2. Identity confirmation before disclosing enquiry details
     assert "Stage 1 — Hindi Introduction and Identity Confirmation" in prompt
-    assert "नमस्ते, क्या मेरी बात शुभम जी से हो रही है?" in prompt
+    assert "नमस्ते, क्या मेरी बात <Student Name> जी से हो रही है?" in prompt
     assert "Do NOT reveal the course, counsellor, or enquiry details before identity confirmation." in prompt
     assert "apologize politely in Hindi and close the call" in prompt
 
     # 3. Course awareness & explicit interest confirmation
     assert "Stage 2 — Course Enquiry and Explicit Interest Confirmation" in prompt
     assert "Proceed to this stage ONLY after the person confirms their identity." in prompt
-    assert "शुभम जी, आपने College Vidya में MBA प्रोग्राम के लिए inquiry की थी। क्या आप MBA प्रोग्राम में interested हैं?" in prompt
-    assert "never assume MBA" in prompt
+    assert "<Student Name> जी, आपने College Vidya में <Course Name> प्रोग्राम के लिए inquiry की थी। क्या आप <Course Name> प्रोग्राम में interested हैं?" in prompt
+    assert "never invent or assume a course name" in prompt
     assert "general course-enquiry question" in prompt
 
     # 4. Interested (assigned counsellor & preferred time), Not Interested, and Unsure branches
     assert "Stage 3 — If the Student Is Interested (Assigned Counsellor & Preferred Time)" in prompt
-    assert "Priya Verma" in prompt
+    assert "<Assigned Counsellor>" in prompt
     assert "Do NOT ask the interest question again once they have decided." in prompt
     assert "Stage 5 — If the Student Is Not Interested (or Unsure)" in prompt
-    assert "कोई बात नहीं, शुभम जी। आपका समय देने के लिए धन्यवाद। आपका दिन शुभ हो।" in prompt
+    assert "कोई बात नहीं, <Student Name> जी। आपका समय देने के लिए धन्यवाद। आपका दिन शुभ हो।" in prompt
     assert "Do NOT ask for a callback time unless the student separately requests to speak with a counsellor." in prompt
 
     # 5. Callback-time capture & confirmation without booking or guarantee claims
@@ -481,7 +483,7 @@ def test_pre_counselling_course_name_and_missing_course_runtime_context(
     assert "Student Name: NONE" in ctx_missing
     assert "Enquired Course: NONE" in ctx_missing
     assert "Assigned Counsellor: NONE" in ctx_missing
-    assert "never assume MBA" in ctx_missing
+    assert "never invent or assume a course name" in ctx_missing
     assert "general course-enquiry question" in ctx_missing
 
     # Empty runtime_metadata (Sara GENERAL mode) preserves exact _GENERAL_MODE_RUNTIME_CONTEXT
@@ -928,7 +930,12 @@ def test_pre_counselling_sample_profile_hindi_first_flow_and_assigned_counsellor
         base_settings=_base_settings(tmp_path),
         base_dir=BASE_DIR,
     )
-    meta = loaded.settings.agent_runtime_metadata
+    ctx_file = load_context_file(
+        "context_pre_counselling_sample.json",
+        context_fields=loaded.profile.context_fields,
+        base_dir=BASE_DIR,
+    )
+    meta = apply_context_to_settings(loaded.settings, ctx_file).agent_runtime_metadata
     assert meta["student_name"] == "Shubham"
     assert meta["course_name"] == "MBA"
     assert meta["assigned_counselor_name"] == "Priya Verma"
@@ -1109,7 +1116,13 @@ def test_proactive_opening_enabled_speaks_seeds_once_logs_and_advances_on_first_
         base_settings=_base_settings(tmp_path),
         base_dir=BASE_DIR,
     )
-    assert loaded.settings.agent_runtime_metadata.get("proactive_opening") is True
+    ctx_file = load_context_file(
+        "context_pre_counselling_sample.json",
+        context_fields=loaded.profile.context_fields,
+        base_dir=BASE_DIR,
+    )
+    settings_with_ctx = apply_context_to_settings(loaded.settings, ctx_file)
+    assert settings_with_ctx.agent_runtime_metadata.get("proactive_opening") is True
 
     provider = _RecordingProvider(
         "gemini",
@@ -1192,7 +1205,7 @@ def test_proactive_opening_enabled_speaks_seeds_once_logs_and_advances_on_first_
             pending_storage_tasks=pending_tasks,
             silence_timeout_seconds=0.0,
             engine=engine,
-            runtime_metadata=loaded.settings.agent_runtime_metadata,
+            runtime_metadata=settings_with_ctx.agent_runtime_metadata,
         )
         if pending_tasks:
             await asyncio.gather(*pending_tasks)

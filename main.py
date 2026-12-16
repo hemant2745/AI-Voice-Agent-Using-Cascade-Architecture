@@ -50,6 +50,7 @@ from engine import (
     PreCounsellingAdapter,
     SummaryMessage,
     TurnRoleAdapter,
+    apply_context_to_settings,
     apply_default_env_overrides,
     discover_agent_profiles,
     export_post_call_summary_json,
@@ -58,6 +59,8 @@ from engine import (
     load_agent_profile,
     load_agent_profile_from_file,
     load_agent_prompt,
+    load_context_file,
+    validate_student_and_context_compatibility,
 )
 from llm import (
     FallbackLLMRouter,
@@ -322,11 +325,14 @@ def _print_latency_summary(latency_history: Sequence[TurnLatencyMetrics]) -> Non
 
 def _build_general_mode_runtime_context(
     runtime_metadata: Mapping[str, Any] | None = None,
+    *,
+    context_fields: Sequence[str] = (),
 ) -> str:
     """Build GENERAL-mode runtime context, optionally enriched with trusted profile metadata."""
     if not runtime_metadata:
         return _GENERAL_MODE_RUNTIME_CONTEXT
 
+    allowed = set(context_fields) if context_fields else None
     raw_role = runtime_metadata.get("role")
     role = raw_role.strip() if isinstance(raw_role, str) and raw_role.strip() else None
     if role == "post_admission" and not any(
@@ -335,39 +341,32 @@ def _build_general_mode_runtime_context(
     ):
         return _GENERAL_MODE_RUNTIME_CONTEXT
 
+    def _allowed_get(*keys: str) -> Any:
+        for key in keys:
+            if allowed is not None and key not in allowed:
+                continue
+            val = runtime_metadata.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+        return None
+
     lines = [_GENERAL_MODE_RUNTIME_CONTEXT]
     if role is not None:
         lines.append(f"Agent Role: {role}")
 
-    raw_student_name = runtime_metadata.get("student_name") or runtime_metadata.get("full_name")
-    student_name = (
-        raw_student_name.strip()
-        if isinstance(raw_student_name, str) and raw_student_name.strip()
-        else None
-    )
+    raw_student_name = _allowed_get("student_name", "full_name")
+    student_name = raw_student_name.strip() if isinstance(raw_student_name, str) else None
 
-    raw_course = (
-        runtime_metadata.get("course_name")
-        or runtime_metadata.get("course")
-        or runtime_metadata.get("program_name")
-    )
-    course_name = (
-        raw_course.strip()
-        if isinstance(raw_course, str) and raw_course.strip()
-        else None
-    )
+    raw_course = _allowed_get("course_name", "course", "program_name")
+    course_name = raw_course.strip() if isinstance(raw_course, str) else None
 
-    raw_counselor = (
-        runtime_metadata.get("assigned_counselor_name")
-        or runtime_metadata.get("assigned_counsellor_name")
-        or runtime_metadata.get("counselor_name")
-        or runtime_metadata.get("counsellor_name")
+    raw_counselor = _allowed_get(
+        "assigned_counselor_name",
+        "assigned_counsellor_name",
+        "counselor_name",
+        "counsellor_name",
     )
-    counselor_name = (
-        raw_counselor.strip()
-        if isinstance(raw_counselor, str) and raw_counselor.strip()
-        else None
-    )
+    counselor_name = raw_counselor.strip() if isinstance(raw_counselor, str) else None
 
     if any(val is not None for val in (student_name, course_name, counselor_name)):
         lines.append(
@@ -393,8 +392,7 @@ def _build_general_mode_runtime_context(
     elif role == "pre_counselling":
         lines.append("Enquired Course: NONE")
         lines.append(
-            "- No specific course name is available; never invent or assume a course "
-            "name (never assume MBA)."
+            "- No specific course name is available; never invent or assume a course name."
         )
         lines.append(
             "- After confirming the person, ask a general course-enquiry question."
@@ -4234,6 +4232,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional path to a student context JSON file to enable post-admission workflow mode.",
     )
     parser.add_argument(
+        "--context-file",
+        type=str,
+        default=None,
+        help="Optional path to a per-call JSON file providing values for profile context_fields.",
+    )
+    parser.add_argument(
         "--agent",
         type=str,
         default=None,
@@ -4545,18 +4549,29 @@ def run(argv: Sequence[str] | None = None) -> int:
                 f"'{loaded_agent_profile.profile.agent_id}'."
             )
         settings = loaded_agent_profile.settings
+        early_logger = setup_logging(
+            log_level=settings.log_level,
+            log_dir=settings.log_dir,
+            secrets_to_redact=(settings.sarvam_api_key, settings.gemini_api_key),
+            console_level="WARNING",
+        )
+        if args.context_file:
+            loaded_context = load_context_file(
+                args.context_file,
+                context_fields=loaded_agent_profile.profile.context_fields,
+                base_dir=BASE_DIR,
+                log=early_logger,
+            )
+            if student is not None:
+                validate_student_and_context_compatibility(student, loaded_context)
+            settings = apply_context_to_settings(settings, loaded_context)
     except ConfigurationError as exc:
         logger = setup_logging()
         logger.error("Configuration error: %s", exc)
         print(f"Configuration Error: {exc}")
         return 1
 
-    logger = setup_logging(
-        log_level=settings.log_level,
-        log_dir=settings.log_dir,
-        secrets_to_redact=(settings.sarvam_api_key, settings.gemini_api_key),
-        console_level="WARNING",
-    )
+    logger = early_logger
 
     try:
         if student is not None:

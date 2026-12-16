@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from engine.agent_config import format_opening_greeting
-from engine.conversation_engine import PreparedTurn
+from engine.conversation_engine import PreparedTurn, guard_template_placeholders
 from security import (
     InputGateAction,
     InputSecurityGate,
@@ -531,9 +531,11 @@ class GenericRoleAdapter:
         *,
         secrets: tuple[str, ...] = (),
     ) -> OutputGateResult:
-        """Evaluate LLM output through `OutputSecurityGate`."""
+        """Evaluate LLM output through `OutputSecurityGate` and placeholder guard."""
         del secrets
-        result = self._output_gate.evaluate(raw_reply, self._security_state)
+        result = guard_template_placeholders(
+            self._output_gate.evaluate(raw_reply, self._security_state)
+        )
         self._last_reply_privacy_blocked = bool(result.blocked)
         return result
 

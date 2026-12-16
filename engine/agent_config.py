@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -25,6 +26,7 @@ from engine.prompt_loader import LoadedPrompt, load_agent_prompt
 DEFAULT_AGENT_ID = "sara_post_admission"
 DEFAULT_AGENTS_DIR = BASE_DIR / "agents"
 DEFAULT_SARA_PROFILE_PATH = Path("agents/sara_post_admission_profile.json")
+logger = logging.getLogger("college_vidya_agent.engine.agent_config")
 VALID_CLOSE_ON_VALUES: frozenset[str] = frozenset({"not_interested", "wrong_person"})
 VALID_ROLE_ADAPTERS: frozenset[str] = frozenset({"generic", "post_admission", "pre_counselling"})
 ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
@@ -883,3 +885,161 @@ def discover_agent_profiles(
         lookup=MappingProxyType(lookup),
         choices=tuple(choices),
     )
+
+
+@dataclass(frozen=True)
+class LoadedContextFile:
+    """Validated per-call context JSON filtered strictly by `context_fields`."""
+
+    path: Path
+    values: Mapping[str, Any]
+    raw_values: Mapping[str, Any]
+    ignored_keys: tuple[str, ...] = ()
+
+
+def load_context_file(
+    context_path: Path | str,
+    *,
+    context_fields: Sequence[str] = (),
+    base_dir: Path = BASE_DIR,
+    log: logging.Logger | None = None,
+) -> LoadedContextFile:
+    """Load and validate a JSON context file, keeping only keys in `context_fields`."""
+    raw = str(context_path).strip()
+    if not raw:
+        raise ConfigurationError("Context file path must not be empty.")
+    candidate = Path(raw)
+    resolved = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+
+    if not resolved.exists():
+        raise ConfigurationError(f"Context file not found: '{resolved}'.")
+    if not resolved.is_file():
+        raise ConfigurationError(f"Context path is not a file: '{resolved}'.")
+
+    try:
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigurationError(
+            f"Unable to parse context JSON '{resolved}': {exc}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ConfigurationError(
+            f"Context file '{resolved}' must contain a JSON object."
+        )
+
+    allowed = set(context_fields)
+    filtered: dict[str, Any] = {}
+    ignored: list[str] = []
+    active_logger = log or logger
+
+    for key, val in payload.items():
+        if key not in allowed:
+            ignored.append(key)
+            active_logger.warning(
+                "Ignoring unlisted context field '%s' from '%s'.",
+                key,
+                resolved,
+            )
+            continue
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                filtered[key] = cleaned
+        elif isinstance(val, (int, float)):
+            filtered[key] = val
+        else:
+            raise ConfigurationError(
+                f"Context field '{key}' in '{resolved}' must be a string or number."
+            )
+
+    return LoadedContextFile(
+        path=resolved,
+        values=MappingProxyType(filtered),
+        raw_values=MappingProxyType(dict(payload)),
+        ignored_keys=tuple(ignored),
+    )
+
+
+def validate_student_and_context_compatibility(
+    student: Any,
+    loaded_context: LoadedContextFile,
+) -> None:
+    """Ensure `--student-file` and `--context-file` do not mix two students' records."""
+    if student is None:
+        return
+
+    raw_student_name = getattr(student, "full_name", None)
+    student_name = raw_student_name.strip() if isinstance(raw_student_name, str) else ""
+    raw_ctx_name = loaded_context.raw_values.get("student_name") or loaded_context.raw_values.get(
+        "full_name"
+    )
+    ctx_name = raw_ctx_name.strip() if isinstance(raw_ctx_name, str) else ""
+
+    if student_name and ctx_name:
+        norm_student = " ".join(student_name.lower().split())
+        norm_ctx = " ".join(ctx_name.lower().split())
+        if norm_student != norm_ctx:
+            raise ConfigurationError(
+                f"Conflicting student names between --student-file ('{student_name}') "
+                f"and --context-file ('{ctx_name}'). Cannot mix two students' data."
+            )
+
+    raw_student_id = getattr(student, "student_id", None)
+    student_id = raw_student_id.strip() if isinstance(raw_student_id, str) else ""
+    raw_ctx_id = loaded_context.raw_values.get("student_id")
+    ctx_id = raw_ctx_id.strip() if isinstance(raw_ctx_id, str) else ""
+    if student_id and ctx_id and student_id.lower() != ctx_id.lower():
+        raise ConfigurationError(
+            f"Conflicting student IDs between --student-file ('{student_id}') "
+            f"and --context-file ('{ctx_id}'). Cannot mix two students' data."
+        )
+
+
+def apply_context_to_settings(
+    settings: Settings,
+    context_data: LoadedContextFile | Mapping[str, Any],
+) -> Settings:
+    """Return a new `Settings` instance merged with allowed per-call context values."""
+    source = (
+        context_data.values
+        if isinstance(context_data, LoadedContextFile)
+        else context_data
+    )
+    allowed = set(getattr(settings, "agent_context_fields", ()) or ())
+    merged_meta = (
+        dict(settings.agent_runtime_metadata)
+        if isinstance(settings.agent_runtime_metadata, Mapping)
+        else {}
+    )
+    for key, val in source.items():
+        if key not in allowed or val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                merged_meta[key] = cleaned
+        elif isinstance(val, (int, float)):
+            merged_meta[key] = val
+
+    opening_template = getattr(settings, "agent_opening_greeting", None)
+    if isinstance(opening_template, str) and opening_template.strip():
+        role_adapter = getattr(settings, "agent_role_adapter", None)
+        if role_adapter == "pre_counselling":
+            greeting_values = merged_meta
+        else:
+            greeting_values = {
+                k: v for k, v in merged_meta.items() if k in ("student_name", "full_name")
+            }
+        rendered_opening = format_opening_greeting(
+            opening_template,
+            greeting_values,
+            fallback_greeting=getattr(settings, "agent_fallback_opening_greeting", None),
+            agent_name=settings.agent_name,
+        )
+        if rendered_opening is not None:
+            merged_meta["opening_greeting"] = rendered_opening
+
+    return replace(settings, agent_runtime_metadata=MappingProxyType(merged_meta))

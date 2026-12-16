@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -32,8 +33,35 @@ _PRE_VERIFICATION_BLOCK_REASONS = frozenset(
         "protected_value_unverified",
         "unverified_phrase",
         "never_disclose_pre_verification",
+        "raw_template_placeholder",
     }
 )
+_RAW_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"<\s*(?:student\s*name|course\s*name|assigned\s*counsell?or|verified\s*student\s*name|[a-z]+(?:_[a-z]+)+)\s*>"
+    r"|\{\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\}",
+    re.IGNORECASE,
+)
+_DEFAULT_PLACEHOLDER_FALLBACK = (
+    "I'm sorry, I didn't quite catch that. Could you please repeat what you said?"
+)
+
+
+def guard_template_placeholders(
+    result: OutputGateResult,
+    *,
+    fallback_text: str = _DEFAULT_PLACEHOLDER_FALLBACK,
+) -> OutputGateResult:
+    """Block any raw unfilled template placeholder before it reaches TTS or history."""
+    if _RAW_TEMPLATE_PLACEHOLDER_RE.search(result.text or ""):
+        logger.warning("OUTPUT GUARD: Blocked raw template placeholder before TTS.")
+        return OutputGateResult(
+            text=fallback_text,
+            action=OutputGateAction.BLOCKED,
+            blocked=True,
+            reset_history_required=True,
+            reason="raw_template_placeholder",
+        )
+    return result
 
 
 _RUNTIME_CONTEXT_HEADER = (
@@ -474,11 +502,14 @@ class ConversationEngine:
     def evaluate_output(self, raw_reply: str) -> OutputGateResult:
         """Evaluate `raw_reply` through the authoritative output security gate."""
         if self._adapter is not None:
-            return self._adapter.evaluate_output(
+            result = self._adapter.evaluate_output(
                 raw_reply,
                 secrets=self._secrets_to_redact,
             )
-        return self._output_gate.evaluate(raw_reply, self._security_state)
+            return guard_template_placeholders(result)
+        return guard_template_placeholders(
+            self._output_gate.evaluate(raw_reply, self._security_state)
+        )
 
     async def _sync_sanitized_or_reset(
         self,
