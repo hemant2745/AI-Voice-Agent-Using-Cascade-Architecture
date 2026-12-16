@@ -43,6 +43,7 @@ from engine import (
     DEFAULT_AGENT_ID,
     DEFAULT_AGENTS_DIR,
     ConversationEngine,
+    GenericRoleAdapter,
     LoadedAgentProfile,
     LoadedPrompt,
     PostAdmissionContextAdapter,
@@ -3788,15 +3789,34 @@ async def run_realtime_stt(
         )
     elif active_role_adapter is None and workflow is not None:
         active_role_adapter = workflow
-    elif (
-        active_role_adapter is None
-        and settings.agent_runtime_metadata.get("role") == "pre_counselling"
-        and settings.agent_runtime_metadata.get("auto_close_on_not_interested") is True
-    ):
+    elif active_role_adapter is None and configured_role_adapter == "pre_counselling":
         active_role_adapter = PreCounsellingAdapter(
             base_runtime_context=_build_general_mode_runtime_context(
                 settings.agent_runtime_metadata
             ),
+            close_on=getattr(settings, "agent_close_on", ("not_interested",)) or ("not_interested",),
+            secrets_to_redact=secrets_to_redact,
+        )
+        active_role_adapter.bind_history_reset(gemini.reset_conversation_history)
+    elif active_role_adapter is None and (
+        configured_role_adapter == "generic"
+        or (
+            configured_role_adapter is None
+            and (
+                getattr(settings, "agent_context_fields", ())
+                or getattr(settings, "agent_close_on", ())
+                or getattr(settings, "agent_opening_greeting", None)
+            )
+        )
+    ):
+        active_role_adapter = GenericRoleAdapter(
+            context_data=settings.agent_runtime_metadata,
+            context_fields=getattr(settings, "agent_context_fields", ()),
+            close_on=getattr(settings, "agent_close_on", ()),
+            opening_greeting=rendered_opening or getattr(settings, "agent_opening_greeting", None),
+            fallback_opening_greeting=getattr(settings, "agent_fallback_opening_greeting", None),
+            agent_name=settings.agent_name,
+            mode_label=getattr(settings, "agent_mode_label", None),
             secrets_to_redact=secrets_to_redact,
         )
         active_role_adapter.bind_history_reset(gemini.reset_conversation_history)

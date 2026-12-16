@@ -46,6 +46,11 @@ from engine.post_call_summary import (
     generate_post_call_summary,
     parse_llm_summary_json,
 )
+from engine.generic_role_adapter import (
+    GenericRoleAdapter,
+    classify_user_close_intent,
+    format_context_field_label,
+)
 from engine.pre_counselling_adapter import PreCounsellingAdapter
 from engine.prompt_loader import LoadedPrompt, load_agent_prompt, resolve_prompt_path
 
@@ -58,6 +63,7 @@ __all__ = [
     "DEFAULT_AGENT_ID",
     "DiscoveredAgentProfile",
     "GeneratedTurn",
+    "GenericRoleAdapter",
     "LoadedAgentProfile",
     "LoadedPrompt",
     "PostAdmissionContextAdapter",
@@ -80,8 +86,10 @@ __all__ = [
     "build_post_admission_runtime_context",
     "build_post_admission_security_policy",
     "build_wrong_person_summary",
+    "classify_user_close_intent",
     "discover_agent_profiles",
     "export_post_call_summary_json",
+    "format_context_field_label",
     "format_opening_greeting",
     "generate_post_call_summary",
     "load_agent_profile",

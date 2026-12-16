@@ -12,7 +12,7 @@
   ],
   "close_on": ["not_interested"],
   "accepts_student_file": false,
-  "role_adapter": "generic",
+  "role_adapter": "pre_counselling",
   "proactive_opening": true,
   "stt_language": "auto",
   "tts_language_mode": "auto",

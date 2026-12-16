@@ -47,7 +47,7 @@ def test_repo_profiles_declare_profile_driven_settings(tmp_path: Path) -> None:
     assert pre.summary_prompt == "prompts/pre_counselling_summary_prompt.txt"
     assert pre.close_on == ("not_interested",)
     assert pre.accepts_student_file is False
-    assert pre.role_adapter == "generic"
+    assert pre.role_adapter == "pre_counselling"
     assert pre.proactive_opening is True
     assert pre.context_fields == ("student_name", "course_name", "assigned_counselor_name")
 
@@ -70,7 +70,7 @@ def test_repo_profiles_declare_profile_driven_settings(tmp_path: Path) -> None:
         BASE_DIR / "prompts" / "pre_counselling_summary_prompt.txt"
     ).resolve()
     assert loaded_pre.settings.agent_accepts_student_file is False
-    assert loaded_pre.settings.agent_role_adapter == "generic"
+    assert loaded_pre.settings.agent_role_adapter == "pre_counselling"
 
 
 def test_misspelled_profile_key_fails_with_clear_configuration_error(tmp_path: Path) -> None:

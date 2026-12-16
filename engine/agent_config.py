@@ -26,7 +26,7 @@ DEFAULT_AGENT_ID = "sara_post_admission"
 DEFAULT_AGENTS_DIR = BASE_DIR / "agents"
 DEFAULT_SARA_PROFILE_PATH = Path("agents/sara_post_admission_profile.json")
 VALID_CLOSE_ON_VALUES: frozenset[str] = frozenset({"not_interested", "wrong_person"})
-VALID_ROLE_ADAPTERS: frozenset[str] = frozenset({"generic", "post_admission"})
+VALID_ROLE_ADAPTERS: frozenset[str] = frozenset({"generic", "post_admission", "pre_counselling"})
 ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
     {
         "agent_id",
