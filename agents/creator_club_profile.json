@@ -1,0 +1,16 @@
+{
+  "agent_id": "sara_creator_club",
+  "agent_name": "Sara",
+  "prompt_path": "prompts/creator_club_system_prompt.txt",
+  "stt_language": "auto",
+  "tts_language_mode": "auto",
+  "runtime_metadata": {
+    "role": "creator_club",
+    "mode_label": "Creator Club",
+    "purpose": "creator_club_onboarding_and_pitch",
+    "proactive_opening": true,
+    "student_name": "Aarav Sharma",
+    "opening_greeting": "नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या मेरी बात Aarav Sharma जी से हो रही है?",
+    "max_output_tokens": 220
+  }
+}

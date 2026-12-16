@@ -1,0 +1,182 @@
+# Post-Call Summary JSON Contract
+
+**Status:** Implementation Reference (not yet formally signed off by LSU)  
+**Supported Agent Modes:**
+- `sara_pre_counselling` — Sara (`Pre-Counselling`)
+- `sara_post_admission` — Sara (`Post-Admission`, legacy alias `sara`)
+
+---
+
+## A. Export Convention
+- **Directory:** `exports/`
+- **Filename:** `summary_<sanitized_call_id>.json`
+- **Encoding:** UTF-8 (`ensure_ascii=False`), standard JSON parseable via `json.loads()`.
+- **Non-Overwriting Behavior:** Existing files are never overwritten. If `summary_<call_id>.json` already exists, a numeric suffix is appended (`summary_<call_id>_1.json`, `summary_<call_id>_2.json`, ...).
+- **Export Failure Handling:** Export errors are sanitized and logged without interrupting call shutdown or altering session cleanup. Consumers must not assume a summary file is guaranteed to exist if an I/O error occurred.
+
+---
+
+## B. Common JSON Envelope
+
+| Field | Type | Meaning & Null/Empty Behavior |
+|---|---|---|
+| `call_id` | `string` | Unique UUID call/session identifier. Never `null`. |
+| `agent_id` | `string` | `"sara_pre_counselling"` or `"sara_post_admission"`. |
+| `agent_name` | `string` | Human-facing name (`"Sara"`). |
+| `agent_mode` | `string` | `"Pre-Counselling"` or `"Post-Admission"`. |
+| `call_started_at` | `string` | Call start timestamp in UTC ISO-8601 ending in `"Z"`. |
+| `call_ended_at` | `string` | Call end timestamp in UTC ISO-8601 ending in `"Z"`. |
+| `call_status` | `string` | Final call status (see Section E vocabulary). |
+| `call_duration_seconds` | `number` | Non-negative call duration in seconds (`float`). |
+| `conversation_summary` | `string` | Concise factual summary (non-empty). |
+| `key_points` | `array<string>` | Factual bullet points (`[]` if none, e.g., empty calls). |
+| `follow_up_required` | `boolean` | Whether a follow-up is indicated. Does **not** imply a callback was booked. |
+| `follow_up_details` | `string \| null` | Concise follow-up note, or `null` if none. |
+| `summary_generated_at` | `string` | Summary creation timestamp in UTC ISO-8601 ending in `"Z"`. |
+| `summary_source` | `string` | `"llm"`, `"deterministic_fallback"`, or `"privacy_redacted"`. |
+| `pre_counselling` | `object \| null` | Populated only when `agent_id == "sara_pre_counselling"`; otherwise `null`. |
+| `post_admission` | `object \| null` | Populated only when `agent_id == "sara_post_admission"`; otherwise `null`. |
+
+---
+
+## C. Pre-Counselling Section (`pre_counselling`)
+
+> **Identity Note:** Pre-Counselling has no authoritative identity verification source. `identity_status` remains `"unverified"` (or `"wrong_person"` / `"unknown"`) and is never promoted to `"verified"` from conversational name confirmation.
+
+| Field | Type / Enums | Meaning & Null/Empty Behavior |
+|---|---|---|
+| `identity_status` | `"verified" \| "wrong_person" \| "unverified" \| "unknown"` | In practice `"unverified"`, `"wrong_person"`, or `"unknown"`. |
+| `course_discussed` | `string \| null` | Course/program discussed, or `null` if unknown. |
+| `interest_status` | `"interested" \| "not_interested" \| "unsure" \| "unknown"` | Student interest classification. |
+| `questions_or_info_requested` | `array<string>` | Questions/topics raised by student (`[]` if none). |
+| `assigned_counsellor` | `string \| null` | Counsellor name only if explicitly mentioned, else `null`. |
+| `preferred_callback_time` | `string \| null` | Latest stated callback preference, or `null`. |
+| `not_interested_reason` | `string \| null` | Reason for declining if stated, else `null`. |
+| `call_outcome` | `string` | Concise factual call outcome (non-empty). |
+
+---
+
+## D. Post-Admission Section (`post_admission`)
+
+> **Authorization Note:** Student-specific context (`university_name`, `program_name`, `mentor_details`, documents) is populated only when authoritative Python identity verification succeeds (`identity_status == "verified"`).
+
+| Field | Type / Enums | Meaning & Null/Empty Behavior |
+|---|---|---|
+| `identity_status` | `"verified" \| "wrong_person" \| "unverified" \| "unknown"` | Authoritative Post-Admission verification outcome. |
+| `university_name` | `string \| null` | University name if verified & authorized/discussed, else `null`. |
+| `program_name` | `string \| null` | Program name if verified & authorized/discussed, else `null`. |
+| `onboarding_progress` | `string \| null` | Progress summary, or `null`. |
+| `documents_discussed` | `array<string>` | Documents/statuses discussed (`[]` if none). |
+| `documents_pending` | `array<string>` | Pending documents (`[]` if none). |
+| `mentor_details` | `string \| null` | Mentor details if discussed, else `null`. |
+| `student_feedback` | `string \| null` | Student feedback if stated, else `null`. |
+| `issues_or_concerns` | `array<string>` | Issues raised (`[]` if none). |
+| `next_action` | `string \| null` | Next step if any, else `null`. |
+
+---
+
+## E. Shared Semantics
+- **`summary_source`:**
+  - `"llm"`: Validated JSON generated by the isolated stateless summary LLM.
+  - `"deterministic_fallback"`: Generated without LLM output (empty call, unverified Post-Admission, SQLite unavailable, or LLM failure/invalid JSON).
+  - `"privacy_redacted"`: Generated deterministically for wrong-person calls; no transcript or student context is sent to the LLM.
+- **`call_status` Vocabulary:**
+  - `"completed_verified"`: Normal completion with authoritative verified identity (Post-Admission).
+  - `"completed_unverified"`: Normal completion (e.g., Pre-Counselling negative-interest closure) without authoritative identity verification.
+  - `"closed_wrong_person"`: Closed after wrong-person detection.
+  - `"interrupted"`: Terminated early (e.g., Ctrl+C / interrupt).
+  - `"error"`: Terminated due to a runtime/provider/device error.
+  - `"incomplete"`: Ended without reaching a terminal completion state.
+- **Timestamps & Duration:** All timestamps are UTC ISO-8601 strings ending in `"Z"`. `call_duration_seconds` is a non-negative `float`.
+- **Null vs. Empty:** `null`, `""`, and `[]` are distinct; missing scalars use `null`, missing lists use `[]`, and unknown details are never invented.
+- **Follow-up Disclaimer:** `follow_up_required: true` indicates only a conversational preference/need; it does **not** mean a callback was booked, a counsellor was notified, or an action was completed.
+- **Privacy Guarantees:** Wrong-person summaries never contain transcripts or student context; unverified Post-Admission summaries omit student-specific fields; `privacy_blocked` messages are excluded; secrets are redacted.
+
+---
+
+## F. LSU Consumption Guidance
+- Identify the agent mode via `agent_id` and `agent_mode` (never rely solely on `agent_name`, which is `"Sara"` for both modes).
+- Use `call_id` as the unique call identifier and treat each JSON file as an independent call record.
+- Do not assume callback booking or external CRM notification has occurred.
+- Handle missing export files gracefully (export failures are logged without blocking shutdown).
+- No specific polling interval or transport protocol is mandated by this contract.
+
+---
+
+## Representative Examples (Fictional Data)
+
+### 1. Pre-Counselling Example (`sara_pre_counselling`)
+```json
+{
+  "call_id": "11111111-2222-3333-4444-555555555555",
+  "agent_id": "sara_pre_counselling",
+  "agent_name": "Sara",
+  "agent_mode": "Pre-Counselling",
+  "call_started_at": "2026-12-02T07:00:00Z",
+  "call_ended_at": "2026-12-02T07:01:15Z",
+  "call_status": "completed_unverified",
+  "call_duration_seconds": 75.0,
+  "conversation_summary": "Caller declined interest in the MBA program; Sara closed the call politely.",
+  "key_points": [
+    "Caller stated they are not interested in the MBA program.",
+    "No callback was requested."
+  ],
+  "follow_up_required": false,
+  "follow_up_details": null,
+  "summary_generated_at": "2026-12-02T07:01:16Z",
+  "summary_source": "llm",
+  "pre_counselling": {
+    "identity_status": "unverified",
+    "course_discussed": "MBA",
+    "interest_status": "not_interested",
+    "questions_or_info_requested": [],
+    "assigned_counsellor": null,
+    "preferred_callback_time": null,
+    "not_interested_reason": null,
+    "call_outcome": "Student not interested; polite closure"
+  },
+  "post_admission": null
+}
+```
+
+### 2. Post-Admission Example (`sara_post_admission`)
+```json
+{
+  "call_id": "66666666-7777-8888-9999-000000000000",
+  "agent_id": "sara_post_admission",
+  "agent_name": "Sara",
+  "agent_mode": "Post-Admission",
+  "call_started_at": "2026-12-02T07:05:00Z",
+  "call_ended_at": "2026-12-02T07:07:30Z",
+  "call_status": "completed_verified",
+  "call_duration_seconds": 150.0,
+  "conversation_summary": "Verified student discussed onboarding status, verified documents, and mentor details.",
+  "key_points": [
+    "Student identity verified.",
+    "Aadhaar verified; marksheet pending.",
+    "Mentor details shared."
+  ],
+  "follow_up_required": true,
+  "follow_up_details": "Pending marksheet submission.",
+  "summary_generated_at": "2026-12-02T07:07:31Z",
+  "summary_source": "llm",
+  "pre_counselling": null,
+  "post_admission": {
+    "identity_status": "verified",
+    "university_name": "Example Online University",
+    "program_name": "Online MBA",
+    "onboarding_progress": "Welcome call completed",
+    "documents_discussed": [
+      "Aadhaar (verified)",
+      "Marksheet (pending)"
+    ],
+    "documents_pending": [
+      "Marksheet"
+    ],
+    "mentor_details": "Assigned Student Mentor",
+    "student_feedback": "Positive",
+    "issues_or_concerns": [],
+    "next_action": "Upload pending marksheet"
+  }
+}
+```

@@ -1,0 +1,65 @@
+{
+  "student_id": "CV-STU-1042",
+  "full_name": "Aarav Sharma",
+  "full_name_devanagari": "आरव शर्मा",
+  "preferred_language": "auto",
+  "registered_phone": "+91-9000000042",
+  "registered_email": "aarav.sharma.test@example.invalid",
+  "university_name": "Amity University Online",
+  "program_name": "Online MBA",
+  "specialization": "Data Science",
+  "admission_status": "confirmed",
+  "admission_session": "July 2026",
+  "counselor_name": "Priya Verma",
+  "support_contact": "1800-420-5757 (dummy)",
+  "mentor": {
+    "name": "Rohan Mehta",
+    "role": "Senior Student Mentor",
+    "contact": "+91-9800011223",
+    "availability": "Monday to Saturday, 10 AM to 7 PM",
+    "is_verified": true
+  },
+  "documents_known": true,
+  "documents": [
+    {
+      "name": "Aadhaar",
+      "status": "verified"
+    },
+    {
+      "name": "Photograph",
+      "status": "verified"
+    },
+    {
+      "name": "10th Marksheet",
+      "status": "verified"
+    },
+    {
+      "name": "12th Marksheet",
+      "status": "pending"
+    },
+    {
+      "name": "Signature",
+      "status": "under_review"
+    }
+  ],
+  "cv_kit": {
+    "eligible": true,
+    "status": "scheduled_after_document_verification",
+    "details": "Includes CV welcome kit, study planner, and LMS guide.",
+    "is_verified": true
+  },
+  "subsidy": {
+    "applicable": true,
+    "scheme_name": "CV Post-Admission Care Grant",
+    "details": "INR 2000 verified academic fee subsidy once documents confirm.",
+    "status": "approved",
+    "is_verified": true
+  },
+  "referral": {
+    "eligible": true,
+    "reward_amount": "up to INR 10000",
+    "terms": "Applicable once the referred friend, relative, or contact takes admission through College Vidya in any university; reward amount depends from university to university.",
+    "details": "Share this opportunity with friends, relatives, or contacts interested in higher education.",
+    "is_verified": true
+  }
+}

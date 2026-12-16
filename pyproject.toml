@@ -1,0 +1,23 @@
+[project]
+name = "college-vidya-post-admission-agent"
+version = "0.1.0"
+description = "College Vidya Post Admission AI Voice Agent (Sara)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=3.6.1",
+    "numpy>=2.5.5",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "sarvamai>=0.1.50",
+    "sounddevice>=0.5.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

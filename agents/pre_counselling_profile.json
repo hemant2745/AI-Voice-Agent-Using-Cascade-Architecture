@@ -1,0 +1,18 @@
+{
+  "agent_id": "sara_pre_counselling",
+  "agent_name": "Sara",
+  "prompt_path": "prompts/pre_counselling_system_prompt.txt",
+  "stt_language": "auto",
+  "tts_language_mode": "auto",
+  "runtime_metadata": {
+    "role": "pre_counselling",
+    "mode_label": "Pre-Counselling",
+    "purpose": "initial_course_inquiry_qualification",
+    "proactive_opening": true,
+    "auto_close_on_not_interested": true,
+    "enable_post_call_summary_llm": true,
+    "student_name": "Shubham",
+    "course_name": "MBA",
+    "assigned_counselor_name": "Priya Verma"
+  }
+}

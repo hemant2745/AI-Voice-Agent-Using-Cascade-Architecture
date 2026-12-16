@@ -1,0 +1,31 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+*.pyc
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments
+.venv/
+
+# Testing caches
+.pytest_cache/
+
+# Environment variables
+.env
+
+# Logs and call outputs
+logs/
+call_outputs/
+
+# Local runtime database and generated exports
+storage/*.db*
+exports/
+
+# Generated files in reports/
+reports/*.json
+reports/*.csv
+reports/*.log
+reports/*.tmp
