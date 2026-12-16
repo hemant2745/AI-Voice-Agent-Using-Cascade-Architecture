@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import difflib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -23,6 +25,36 @@ from engine.prompt_loader import LoadedPrompt, load_agent_prompt
 DEFAULT_AGENT_ID = "sara_post_admission"
 DEFAULT_AGENTS_DIR = BASE_DIR / "agents"
 DEFAULT_SARA_PROFILE_PATH = Path("agents/sara_post_admission_profile.json")
+VALID_CLOSE_ON_VALUES: frozenset[str] = frozenset({"not_interested", "wrong_person"})
+VALID_ROLE_ADAPTERS: frozenset[str] = frozenset({"generic", "post_admission"})
+ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "agent_id",
+        "aliases",
+        "agent_name",
+        "mode_label",
+        "prompt_path",
+        "opening_greeting",
+        "fallback_opening_greeting",
+        "context_fields",
+        "close_on",
+        "summary_prompt",
+        "accepts_student_file",
+        "role_adapter",
+        "proactive_opening",
+        "llm_provider",
+        "llm_model",
+        "llm_timeout_seconds",
+        "stt_model",
+        "stt_language",
+        "tts_model",
+        "tts_speaker",
+        "tts_language_mode",
+        "max_output_tokens",
+        "runtime_metadata",
+    }
+)
+_PLACEHOLDER_PATTERN = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
 def _clean_required_str(value: Any, field_name: str) -> str:
@@ -50,6 +82,15 @@ class AgentProfile:
     agent_name: str
     prompt_path: Path | str
     aliases: tuple[str, ...] = ()
+    mode_label: str | None = None
+    opening_greeting: str | None = None
+    fallback_opening_greeting: str | None = None
+    context_fields: tuple[str, ...] = ()
+    close_on: tuple[str, ...] = ()
+    summary_prompt: Path | str | None = None
+    accepts_student_file: bool = False
+    role_adapter: str | None = None
+    proactive_opening: bool = False
     llm_provider: str | None = None
     llm_model: str | None = None
     llm_timeout_seconds: float | None = None
@@ -58,6 +99,7 @@ class AgentProfile:
     tts_model: str | None = None
     tts_speaker: str | None = None
     tts_language_mode: str | None = None
+    max_output_tokens: int | None = None
     runtime_metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -75,6 +117,68 @@ class AgentProfile:
 
         normalized_aliases = _normalize_aliases(self.aliases, agent_id=self.agent_id)
         object.__setattr__(self, "aliases", normalized_aliases)
+
+        object.__setattr__(
+            self,
+            "mode_label",
+            _clean_optional_str(self.mode_label, "mode_label"),
+        )
+        object.__setattr__(
+            self,
+            "opening_greeting",
+            _clean_optional_str(self.opening_greeting, "opening_greeting"),
+        )
+        object.__setattr__(
+            self,
+            "fallback_opening_greeting",
+            _clean_optional_str(
+                self.fallback_opening_greeting,
+                "fallback_opening_greeting",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "context_fields",
+            _normalize_context_fields(self.context_fields, agent_id=self.agent_id),
+        )
+        object.__setattr__(
+            self,
+            "close_on",
+            _normalize_close_on(self.close_on, agent_id=self.agent_id),
+        )
+
+        if self.summary_prompt is not None:
+            if isinstance(self.summary_prompt, Path):
+                if not str(self.summary_prompt).strip():
+                    raise ConfigurationError("Agent profile 'summary_prompt' must not be empty.")
+            elif isinstance(self.summary_prompt, str):
+                cleaned_summary = self.summary_prompt.strip()
+                if not cleaned_summary:
+                    raise ConfigurationError("Agent profile 'summary_prompt' must not be empty.")
+                object.__setattr__(self, "summary_prompt", cleaned_summary)
+            else:
+                raise ConfigurationError("Agent profile 'summary_prompt' must be a file path string.")
+
+        if not isinstance(self.accepts_student_file, bool):
+            raise ConfigurationError("Agent profile 'accepts_student_file' must be a boolean.")
+        if not isinstance(self.proactive_opening, bool):
+            raise ConfigurationError("Agent profile 'proactive_opening' must be a boolean.")
+
+        cleaned_adapter = _clean_optional_str(self.role_adapter, "role_adapter")
+        object.__setattr__(
+            self,
+            "role_adapter",
+            cleaned_adapter.lower() if cleaned_adapter is not None else None,
+        )
+
+        if self.max_output_tokens is not None and (
+            isinstance(self.max_output_tokens, bool)
+            or not isinstance(self.max_output_tokens, int)
+            or self.max_output_tokens <= 0
+        ):
+            raise ConfigurationError(
+                f"Agent profile 'max_output_tokens' for '{self.agent_id}' must be a positive integer."
+            )
 
         if self.runtime_metadata is None:
             frozen_meta: Mapping[str, Any] = MappingProxyType({})
@@ -105,6 +209,135 @@ def _normalize_aliases(raw_aliases: Any, *, agent_id: str) -> tuple[str, ...]:
         seen.add(key)
         cleaned_list.append(alias)
     return tuple(cleaned_list)
+
+
+def _normalize_context_fields(raw_fields: Any, *, agent_id: str) -> tuple[str, ...]:
+    """Validate and normalize declared `context_fields` names."""
+    if raw_fields is None:
+        return ()
+    if isinstance(raw_fields, (str, bytes)) or not isinstance(raw_fields, Sequence):
+        raise ConfigurationError(
+            f"Agent profile 'context_fields' for '{agent_id}' must be a list of field names."
+        )
+    seen: set[str] = set()
+    cleaned_list: list[str] = []
+    for item in raw_fields:
+        field_name = _clean_required_str(item, "context_fields[]")
+        if any(ch.isspace() for ch in field_name) or "{" in field_name or "}" in field_name:
+            raise ConfigurationError(
+                f"Invalid context field name '{field_name}' in agent '{agent_id}'."
+            )
+        if field_name not in seen:
+            seen.add(field_name)
+            cleaned_list.append(field_name)
+    return tuple(cleaned_list)
+
+
+def _normalize_close_on(raw_close_on: Any, *, agent_id: str) -> tuple[str, ...]:
+    """Validate and normalize deterministic `close_on` intent triggers."""
+    if raw_close_on is None:
+        return ()
+    if isinstance(raw_close_on, (str, bytes)) or not isinstance(raw_close_on, Sequence):
+        raise ConfigurationError(
+            f"Agent profile 'close_on' for '{agent_id}' must be a list of intent names."
+        )
+    allowed_desc = ", ".join(sorted(VALID_CLOSE_ON_VALUES))
+    seen: set[str] = set()
+    cleaned_list: list[str] = []
+    for item in raw_close_on:
+        raw_val = _clean_required_str(item, "close_on[]").lower()
+        if raw_val not in VALID_CLOSE_ON_VALUES:
+            raise ConfigurationError(
+                f"Unknown close_on value '{raw_val}' in agent '{agent_id}'. "
+                f"Must be one of: {allowed_desc}."
+            )
+        if raw_val not in seen:
+            seen.add(raw_val)
+            cleaned_list.append(raw_val)
+    return tuple(cleaned_list)
+
+
+def resolve_summary_prompt_path(
+    summary_prompt: Path | str | None,
+    *,
+    base_dir: Path = BASE_DIR,
+    agent_id: str = "<agent>",
+) -> Path | None:
+    """Resolve and validate an optional `summary_prompt` file path."""
+    if summary_prompt is None:
+        return None
+    raw = str(summary_prompt).strip()
+    if not raw:
+        raise ConfigurationError(f"Agent profile 'summary_prompt' for '{agent_id}' must not be empty.")
+    candidate = Path(raw)
+    resolved = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+    if not resolved.exists():
+        raise ConfigurationError(
+            f"Summary prompt file not found for agent '{agent_id}': '{resolved}'."
+        )
+    if not resolved.is_file():
+        raise ConfigurationError(
+            f"Summary prompt path for agent '{agent_id}' is not a file: '{resolved}'."
+        )
+    return resolved
+
+
+def format_opening_greeting(
+    template: str | None,
+    values: Mapping[str, Any] | None = None,
+    *,
+    fallback_greeting: str | None = None,
+    agent_name: str | None = None,
+) -> str | None:
+    """Substitute `{placeholder}` tokens in `template`, using a safe natural fallback if any are missing."""
+    if not isinstance(template, str) or not template.strip():
+        return None
+    context = values if isinstance(values, Mapping) else {}
+    missing_placeholder = False
+
+    def _lookup_value(key: str) -> str | None:
+        val = context.get(key)
+        if val is None and key == "agent_name" and isinstance(agent_name, str) and agent_name.strip():
+            val = agent_name.strip()
+        if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+            cleaned = str(val).strip()
+            return cleaned if cleaned else None
+        return None
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal missing_placeholder
+        resolved = _lookup_value(match.group(1))
+        if resolved is None:
+            missing_placeholder = True
+            return ""
+        return resolved
+
+    rendered = _PLACEHOLDER_PATTERN.sub(_replace, template)
+    if not missing_placeholder:
+        cleaned = re.sub(r"[ \t]{2,}", " ", rendered).strip()
+        return cleaned or None
+
+    speaker = (
+        agent_name.strip()
+        if isinstance(agent_name, str) and agent_name.strip()
+        else "Sara"
+    )
+    if isinstance(fallback_greeting, str) and fallback_greeting.strip():
+        fb_missing = False
+
+        def _replace_fb(match: re.Match[str]) -> str:
+            nonlocal fb_missing
+            resolved = _lookup_value(match.group(1))
+            if resolved is None:
+                fb_missing = True
+                return ""
+            return resolved
+
+        fb_rendered = _PLACEHOLDER_PATTERN.sub(_replace_fb, fallback_greeting)
+        if not fb_missing and fb_rendered.strip():
+            return re.sub(r"[ \t]{2,}", " ", fb_rendered).strip()
+
+    return f"नमस्ते, मैं {speaker} बात कर रही हूँ।"
 
 
 @dataclass(frozen=True)
@@ -219,8 +452,9 @@ def validate_agent_profile(
     profile: AgentProfile,
     *,
     base_settings: Settings | None = None,
+    base_dir: Path = BASE_DIR,
 ) -> AgentProfile:
-    """Validate optional LLM, STT, and TTS overrides on an `AgentProfile`."""
+    """Validate optional LLM, STT, TTS, role adapter, and summary overrides on an `AgentProfile`."""
     if profile.llm_timeout_seconds is not None and profile.llm_timeout_seconds <= 0:
         raise ConfigurationError(
             f"Invalid llm_timeout_seconds '{profile.llm_timeout_seconds}' for agent '{profile.agent_id}'. Must be > 0."
@@ -247,6 +481,59 @@ def validate_agent_profile(
                 f"in agent '{profile.agent_id}'."
             )
 
+    if profile.role_adapter is not None and profile.role_adapter not in VALID_ROLE_ADAPTERS:
+        allowed_adapters = ", ".join(sorted(VALID_ROLE_ADAPTERS))
+        raise ConfigurationError(
+            f"Invalid role_adapter '{profile.role_adapter}' for agent '{profile.agent_id}'. "
+            f"Must be one of: {allowed_adapters}."
+        )
+
+    resolve_summary_prompt_path(
+        profile.summary_prompt,
+        base_dir=base_dir,
+        agent_id=profile.agent_id,
+    )
+
+    meta = profile.runtime_metadata
+    if isinstance(meta, Mapping):
+        if (
+            profile.mode_label is not None
+            and "mode_label" in meta
+            and meta["mode_label"] != profile.mode_label
+        ):
+            raise ConfigurationError(
+                f"Conflicting 'mode_label' between top-level profile field and 'runtime_metadata' "
+                f"in agent '{profile.agent_id}'."
+            )
+        if (
+            profile.opening_greeting is not None
+            and "opening_greeting" in meta
+            and meta["opening_greeting"] != profile.opening_greeting
+        ):
+            raise ConfigurationError(
+                f"Conflicting 'opening_greeting' between top-level profile field and 'runtime_metadata' "
+                f"in agent '{profile.agent_id}'."
+            )
+        if (
+            profile.max_output_tokens is not None
+            and "max_output_tokens" in meta
+            and meta["max_output_tokens"] != profile.max_output_tokens
+        ):
+            raise ConfigurationError(
+                f"Conflicting 'max_output_tokens' between top-level profile field and 'runtime_metadata' "
+                f"in agent '{profile.agent_id}'."
+            )
+        if (
+            "proactive_opening" in meta
+            and isinstance(meta["proactive_opening"], bool)
+            and profile.proactive_opening is True
+            and meta["proactive_opening"] is False
+        ):
+            raise ConfigurationError(
+                f"Conflicting 'proactive_opening' between top-level profile field and 'runtime_metadata' "
+                f"in agent '{profile.agent_id}'."
+            )
+
     return profile
 
 
@@ -255,15 +542,59 @@ def apply_agent_profile_to_settings(
     profile: AgentProfile,
     *,
     resolved_prompt_path: Path | None = None,
+    resolved_summary_prompt_path: Path | None = None,
 ) -> Settings:
     """Return a new isolated `Settings` instance with `profile` overrides applied."""
     prompt_path = resolved_prompt_path or Path(profile.prompt_path)
+    summary_prompt_path = resolved_summary_prompt_path
+    if summary_prompt_path is None and profile.summary_prompt is not None:
+        summary_prompt_path = Path(profile.summary_prompt)
+
+    merged_meta = dict(profile.runtime_metadata) if isinstance(profile.runtime_metadata, Mapping) else {}
+    effective_mode_label = profile.mode_label
+    if effective_mode_label is not None and "mode_label" not in merged_meta:
+        merged_meta["mode_label"] = effective_mode_label
+    elif effective_mode_label is None and isinstance(merged_meta.get("mode_label"), str):
+        effective_mode_label = merged_meta["mode_label"].strip() or None
+
+    effective_max_tokens = profile.max_output_tokens
+    if effective_max_tokens is not None and "max_output_tokens" not in merged_meta:
+        merged_meta["max_output_tokens"] = effective_max_tokens
+    elif effective_max_tokens is None and isinstance(merged_meta.get("max_output_tokens"), int):
+        effective_max_tokens = merged_meta["max_output_tokens"]
+
+    effective_proactive = profile.proactive_opening
+    if "proactive_opening" not in merged_meta and effective_proactive:
+        merged_meta["proactive_opening"] = True
+    elif "proactive_opening" in merged_meta and isinstance(merged_meta["proactive_opening"], bool):
+        effective_proactive = merged_meta["proactive_opening"]
+
+    if profile.opening_greeting is not None and "opening_greeting" not in merged_meta:
+        rendered_opening = format_opening_greeting(
+            profile.opening_greeting,
+            merged_meta,
+            fallback_greeting=profile.fallback_opening_greeting,
+            agent_name=profile.agent_name,
+        )
+        if rendered_opening is not None:
+            merged_meta["opening_greeting"] = rendered_opening
+
     updates: dict[str, Any] = {
         "agent_id": profile.agent_id,
         "agent_name": profile.agent_name,
         "agent_prompt_path": prompt_path,
         "sara_system_prompt_path": prompt_path,
-        "agent_runtime_metadata": profile.runtime_metadata,
+        "agent_runtime_metadata": MappingProxyType(merged_meta),
+        "agent_mode_label": effective_mode_label,
+        "agent_opening_greeting": profile.opening_greeting,
+        "agent_fallback_opening_greeting": profile.fallback_opening_greeting,
+        "agent_context_fields": profile.context_fields,
+        "agent_close_on": profile.close_on,
+        "agent_summary_prompt_path": summary_prompt_path,
+        "agent_accepts_student_file": profile.accepts_student_file,
+        "agent_role_adapter": profile.role_adapter,
+        "agent_proactive_opening": effective_proactive,
+        "agent_max_output_tokens": effective_max_tokens,
     }
     if profile.llm_provider is not None:
         updates["primary_llm_provider"] = profile.llm_provider.strip().lower()
@@ -300,16 +631,22 @@ def load_agent_profile(
         if profile is not None
         else build_default_sara_profile(base_settings, base_dir=base_dir)
     )
-    validate_agent_profile(active_profile, base_settings=base_settings)
+    validate_agent_profile(active_profile, base_settings=base_settings, base_dir=base_dir)
 
     loaded_prompt = load_agent_prompt(
         active_profile.prompt_path,
         base_dir=base_dir,
     )
+    resolved_summary_prompt = resolve_summary_prompt_path(
+        active_profile.summary_prompt,
+        base_dir=base_dir,
+        agent_id=active_profile.agent_id,
+    )
     isolated_settings = apply_agent_profile_to_settings(
         base_settings,
         active_profile,
         resolved_prompt_path=loaded_prompt.path,
+        resolved_summary_prompt_path=resolved_summary_prompt,
     )
     return LoadedAgentProfile(
         profile=active_profile,
@@ -329,6 +666,20 @@ def parse_agent_profile_payload(
             f"Agent profile '{source_label}' must contain a JSON object."
         )
 
+    unknown_keys = sorted(set(payload.keys()) - ALLOWED_PROFILE_KEYS)
+    if unknown_keys:
+        details: list[str] = []
+        allowed_sorted = sorted(ALLOWED_PROFILE_KEYS)
+        for bad_key in unknown_keys:
+            suggestion = difflib.get_close_matches(bad_key, allowed_sorted, n=1, cutoff=0.6)
+            if suggestion:
+                details.append(f"'{bad_key}' (did you mean '{suggestion[0]}'?)")
+            else:
+                details.append(f"'{bad_key}'")
+        raise ConfigurationError(
+            f"Unknown key(s) in agent profile '{source_label}': {', '.join(details)}."
+        )
+
     raw_timeout = payload.get("llm_timeout_seconds")
     timeout_val: float | None
     if raw_timeout is None:
@@ -338,6 +689,60 @@ def parse_agent_profile_payload(
     else:
         raise ConfigurationError(
             f"Agent profile 'llm_timeout_seconds' in '{source_label}' must be a positive number."
+        )
+
+    raw_max_tokens = payload.get("max_output_tokens")
+    max_tokens_val: int | None
+    if raw_max_tokens is None:
+        max_tokens_val = None
+    elif isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool):
+        max_tokens_val = raw_max_tokens
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'max_output_tokens' in '{source_label}' must be a positive integer."
+        )
+
+    raw_accepts_student = payload.get("accepts_student_file")
+    if raw_accepts_student is None:
+        accepts_student_file = False
+    elif isinstance(raw_accepts_student, bool):
+        accepts_student_file = raw_accepts_student
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'accepts_student_file' in '{source_label}' must be a boolean."
+        )
+
+    raw_proactive_opening = payload.get("proactive_opening")
+    if raw_proactive_opening is None:
+        proactive_opening = False
+    elif isinstance(raw_proactive_opening, bool):
+        proactive_opening = raw_proactive_opening
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'proactive_opening' in '{source_label}' must be a boolean."
+        )
+
+    raw_summary_prompt = payload.get("summary_prompt")
+    if raw_summary_prompt is None:
+        summary_prompt_val: str | None = None
+    elif isinstance(raw_summary_prompt, str) and raw_summary_prompt.strip():
+        summary_prompt_val = raw_summary_prompt.strip()
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'summary_prompt' in '{source_label}' must be a non-empty string."
+        )
+
+    raw_runtime_meta = payload.get("runtime_metadata") or {}
+    if not isinstance(raw_runtime_meta, dict):
+        raise ConfigurationError("Agent profile 'runtime_metadata' must be a mapping.")
+    if (
+        "proactive_opening" in payload
+        and "proactive_opening" in raw_runtime_meta
+        and payload["proactive_opening"] != raw_runtime_meta["proactive_opening"]
+    ):
+        raise ConfigurationError(
+            f"Conflicting 'proactive_opening' between top-level profile field and 'runtime_metadata' "
+            f"in '{source_label}'."
         )
 
     raw_prompt = payload.get("prompt_path")
@@ -351,6 +756,19 @@ def parse_agent_profile_payload(
         agent_name=payload.get("agent_name", ""),
         prompt_path=raw_prompt,
         aliases=payload.get("aliases"),
+        mode_label=_clean_optional_str(payload.get("mode_label"), "mode_label"),
+        opening_greeting=_clean_optional_str(
+            payload.get("opening_greeting"), "opening_greeting"
+        ),
+        fallback_opening_greeting=_clean_optional_str(
+            payload.get("fallback_opening_greeting"), "fallback_opening_greeting"
+        ),
+        context_fields=payload.get("context_fields"),
+        close_on=payload.get("close_on"),
+        summary_prompt=summary_prompt_val,
+        accepts_student_file=accepts_student_file,
+        role_adapter=_clean_optional_str(payload.get("role_adapter"), "role_adapter"),
+        proactive_opening=proactive_opening,
         llm_provider=_clean_optional_str(payload.get("llm_provider"), "llm_provider"),
         llm_model=_clean_optional_str(payload.get("llm_model"), "llm_model"),
         llm_timeout_seconds=timeout_val,
@@ -361,7 +779,8 @@ def parse_agent_profile_payload(
         tts_language_mode=_clean_optional_str(
             payload.get("tts_language_mode"), "tts_language_mode"
         ),
-        runtime_metadata=payload.get("runtime_metadata") or {},
+        max_output_tokens=max_tokens_val,
+        runtime_metadata=raw_runtime_meta,
     )
 
 
@@ -431,7 +850,7 @@ def discover_agent_profiles(
             ) from exc
 
         profile = parse_agent_profile_payload(payload, source_label=profile_path)
-        validate_agent_profile(profile)
+        validate_agent_profile(profile, base_dir=base_dir)
         entry = DiscoveredAgentProfile(profile=profile, path=profile_path)
 
         id_key = profile.agent_id.strip().lower()

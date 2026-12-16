@@ -158,6 +158,16 @@ class Settings:
     agent_id: str = "general"
     agent_name: str = DEFAULT_AGENT_NAME
     agent_runtime_metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    agent_mode_label: str | None = None
+    agent_opening_greeting: str | None = None
+    agent_fallback_opening_greeting: str | None = None
+    agent_context_fields: tuple[str, ...] = ()
+    agent_close_on: tuple[str, ...] = ()
+    agent_summary_prompt_path: Path | None = None
+    agent_accepts_student_file: bool = False
+    agent_role_adapter: str | None = None
+    agent_proactive_opening: bool = False
+    agent_max_output_tokens: int | None = None
     log_level: str = DEFAULT_LOG_LEVEL
     sarvam_stt_model: str = DEFAULT_SARVAM_STT_MODEL
     sarvam_stt_language: str = DEFAULT_SARVAM_STT_LANGUAGE

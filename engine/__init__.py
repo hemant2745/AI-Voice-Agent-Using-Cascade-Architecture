@@ -1,8 +1,11 @@
 """Generic prompt-driven voice agent engine utilities."""
 
 from engine.agent_config import (
+    ALLOWED_PROFILE_KEYS,
     DEFAULT_AGENT_ID,
     DEFAULT_AGENTS_DIR,
+    VALID_CLOSE_ON_VALUES,
+    VALID_ROLE_ADAPTERS,
     AgentProfile,
     AgentRegistry,
     DiscoveredAgentProfile,
@@ -11,9 +14,11 @@ from engine.agent_config import (
     apply_default_env_overrides,
     build_default_sara_profile,
     discover_agent_profiles,
+    format_opening_greeting,
     load_agent_profile,
     load_agent_profile_from_file,
     parse_agent_profile_payload,
+    resolve_summary_prompt_path,
     validate_agent_profile,
 )
 from engine.conversation_engine import (
@@ -45,6 +50,7 @@ from engine.pre_counselling_adapter import PreCounsellingAdapter
 from engine.prompt_loader import LoadedPrompt, load_agent_prompt, resolve_prompt_path
 
 __all__ = [
+    "ALLOWED_PROFILE_KEYS",
     "AgentProfile",
     "AgentRegistry",
     "ConversationEngine",
@@ -63,6 +69,8 @@ __all__ = [
     "SummaryMessage",
     "SummaryValidationError",
     "TurnRoleAdapter",
+    "VALID_CLOSE_ON_VALUES",
+    "VALID_ROLE_ADAPTERS",
     "WorkflowRoleAdapter",
     "apply_agent_profile_to_settings",
     "apply_default_env_overrides",
@@ -74,6 +82,7 @@ __all__ = [
     "build_wrong_person_summary",
     "discover_agent_profiles",
     "export_post_call_summary_json",
+    "format_opening_greeting",
     "generate_post_call_summary",
     "load_agent_profile",
     "load_agent_profile_from_file",
@@ -81,5 +90,6 @@ __all__ = [
     "parse_agent_profile_payload",
     "parse_llm_summary_json",
     "resolve_prompt_path",
+    "resolve_summary_prompt_path",
     "validate_agent_profile",
 ]

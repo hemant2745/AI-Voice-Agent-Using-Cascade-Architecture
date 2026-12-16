@@ -52,6 +52,7 @@ from engine import (
     apply_default_env_overrides,
     discover_agent_profiles,
     export_post_call_summary_json,
+    format_opening_greeting,
     generate_post_call_summary,
     load_agent_profile,
     load_agent_profile_from_file,
@@ -473,19 +474,16 @@ def _ensure_utf8_console() -> None:
 def _resolve_agent_mode_label(
     agent_name: str,
     runtime_metadata: Mapping[str, Any] | None = None,
+    *,
+    mode_label: str | None = None,
 ) -> str | None:
-    """Return human-readable mode label for Sara modes when configured."""
+    """Return human-readable mode label for configured agents."""
+    if isinstance(mode_label, str) and mode_label.strip():
+        return mode_label.strip()
     if isinstance(runtime_metadata, Mapping):
         raw_label = runtime_metadata.get("mode_label")
         if isinstance(raw_label, str) and raw_label.strip():
             return raw_label.strip()
-        raw_role = runtime_metadata.get("role")
-        if raw_role == "pre_counselling":
-            return "Pre-Counselling"
-        if raw_role == "creator_club":
-            return "Creator Club"
-        if raw_role == "post_admission":
-            return "Post-Admission"
     if (agent_name.strip() or "Sara").lower() == "sara":
         return "Post-Admission"
     return None
@@ -494,13 +492,19 @@ def _resolve_agent_mode_label(
 def _format_banner_title(
     agent_name: str,
     runtime_metadata: Mapping[str, Any] | None = None,
+    *,
+    mode_label: str | None = None,
 ) -> str:
     """Build the uppercase banner title from `agent_name` and optional mode metadata."""
     cleaned = agent_name.strip() or "Sara"
     if cleaned.lower() == "sara":
-        mode_label = _resolve_agent_mode_label(cleaned, runtime_metadata)
-        if mode_label:
-            return f"COLLEGE VIDYA - SARA ({mode_label.upper()})"
+        resolved_label = _resolve_agent_mode_label(
+            cleaned,
+            runtime_metadata,
+            mode_label=mode_label,
+        )
+        if resolved_label:
+            return f"COLLEGE VIDYA - SARA ({resolved_label.upper()})"
         return "COLLEGE VIDYA - SARA AI AGENT"
     if cleaned.lower().startswith("college vidya "):
         cleaned = cleaned[len("college vidya "):].strip() or cleaned
@@ -538,12 +542,15 @@ def _print_header(
         else f"{settings.audio_channels} (Mono)"
     )
 
+    profile_mode_label = getattr(settings, "agent_mode_label", None)
     agent_mode_label = _resolve_agent_mode_label(
-        settings.agent_name, settings.agent_runtime_metadata
+        settings.agent_name,
+        settings.agent_runtime_metadata,
+        mode_label=profile_mode_label,
     )
     print("===============================================")
     print(
-        f"       {_format_banner_title(settings.agent_name, settings.agent_runtime_metadata)}"
+        f"       {_format_banner_title(settings.agent_name, settings.agent_runtime_metadata, mode_label=profile_mode_label)}"
     )
     print("===============================================")
     print()
@@ -2596,6 +2603,9 @@ async def _llm_tts_worker(
     turn_stt_timing_meta: dict[int, dict[str, float | None]] | None = None,
     latency_history: deque[TurnLatencyMetrics] | None = None,
     barge_in_controller: SentenceAwareBargeInController | None = None,
+    opening_greeting: str | None = None,
+    fallback_opening_greeting: str | None = None,
+    proactive_opening: bool | None = None,
 ) -> None:
     """Process finalized turns in order with generation-ID staleness protection."""
     active_state = state_manager or ConversationStateManager()
@@ -2687,13 +2697,41 @@ async def _llm_tts_worker(
                     )
                     if opening_ok and not opening_interrupted:
                         tracker.mark_activity()
+        meta_proactive = (
+            runtime_metadata.get("proactive_opening")
+            if isinstance(runtime_metadata, Mapping)
+            else None
+        )
+        effective_proactive_opening = (
+            meta_proactive if isinstance(meta_proactive, bool) else bool(proactive_opening)
+        )
+        effective_opening_template = opening_greeting or (
+            runtime_metadata.get("opening_greeting")
+            if isinstance(runtime_metadata, Mapping)
+            else None
+        )
+        effective_fallback_greeting = fallback_opening_greeting or (
+            runtime_metadata.get("fallback_opening_greeting")
+            if isinstance(runtime_metadata, Mapping)
+            else None
+        )
+        static_opening_text = (
+            format_opening_greeting(
+                effective_opening_template,
+                runtime_metadata,
+                fallback_greeting=(
+                    effective_fallback_greeting
+                    if isinstance(effective_fallback_greeting, str)
+                    else None
+                ),
+                agent_name=agent_name,
+            )
+            if isinstance(effective_opening_template, str) and effective_opening_template.strip()
+            else None
+        )
         if (
             not adapter_opening_played
-            and isinstance(runtime_metadata, Mapping)
-            and (
-                runtime_metadata.get("proactive_opening") is True
-                or isinstance(runtime_metadata.get("opening_greeting"), str)
-            )
+            and (effective_proactive_opening or static_opening_text is not None)
             and not stop_event.is_set()
         ):
             if stream_ready_event is not None:
@@ -2704,12 +2742,6 @@ async def _llm_tts_worker(
                         continue
             opening_seeded = False
             opening_gen_id = active_state.generation_id
-            static_opening = runtime_metadata.get("opening_greeting")
-            static_opening_text = (
-                static_opening.strip()
-                if isinstance(static_opening, str) and static_opening.strip()
-                else None
-            )
             can_generate_opening = callable(getattr(gemini, "generate", None)) or callable(
                 getattr(getattr(gemini, "primary_provider", None), "generate", None)
             )
@@ -3709,29 +3741,47 @@ async def run_realtime_stt(
         )
 
     secrets_to_redact = (settings.sarvam_api_key, settings.gemini_api_key)
-    is_creator_club = (
-        getattr(settings, "agent_id", "") == "sara_creator_club"
-        or (
-            isinstance(settings.agent_runtime_metadata, Mapping)
-            and settings.agent_runtime_metadata.get("role") == "creator_club"
-        )
+    runtime_meta_map = (
+        settings.agent_runtime_metadata
+        if isinstance(settings.agent_runtime_metadata, Mapping)
+        else {}
     )
-    if is_creator_club and student is not None:
-        updated_meta = dict(settings.agent_runtime_metadata or {})
-        updated_meta["student_name"] = student.full_name
-        updated_meta["opening_greeting"] = (
-            f"नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या मेरी बात {student.full_name} जी से हो रही है?"
+    opening_template = getattr(settings, "agent_opening_greeting", None) or runtime_meta_map.get(
+        "opening_greeting"
+    )
+    rendered_opening: str | None = None
+    if isinstance(opening_template, str) and opening_template.strip():
+        greeting_values: dict[str, Any] = dict(runtime_meta_map)
+        if student is not None:
+            greeting_values["student_name"] = student.full_name
+            greeting_values["full_name"] = student.full_name
+        rendered_opening = format_opening_greeting(
+            opening_template,
+            greeting_values,
+            fallback_greeting=getattr(settings, "agent_fallback_opening_greeting", None),
+            agent_name=settings.agent_name,
         )
+
+    if student is not None and rendered_opening:
+        updated_meta = dict(runtime_meta_map)
+        updated_meta["student_name"] = student.full_name
+        updated_meta["opening_greeting"] = rendered_opening
         from dataclasses import replace as _dataclass_replace
         from types import MappingProxyType
 
         settings = _dataclass_replace(
             settings,
+            agent_opening_greeting=rendered_opening,
             agent_runtime_metadata=MappingProxyType(updated_meta),
         )
 
+    configured_role_adapter = getattr(settings, "agent_role_adapter", None)
+    use_post_admission_adapter = (
+        configured_role_adapter == "post_admission"
+        or (configured_role_adapter is None and student is not None)
+    )
     active_role_adapter: Any = role_adapter
-    if active_role_adapter is None and student is not None and not is_creator_club:
+    if active_role_adapter is None and student is not None and use_post_admission_adapter:
         active_role_adapter = _build_post_admission_adapter(
             student,
             secrets_to_redact=secrets_to_redact,
@@ -3837,6 +3887,9 @@ async def run_realtime_stt(
             turn_stt_timing_meta=turn_stt_timing_meta,
             latency_history=latency_history,
             barge_in_controller=barge_in_controller,
+            opening_greeting=rendered_opening or getattr(settings, "agent_opening_greeting", None),
+            fallback_opening_greeting=getattr(settings, "agent_fallback_opening_greeting", None),
+            proactive_opening=bool(getattr(settings, "agent_proactive_opening", False)),
             **(
                 {"runtime_metadata": settings.agent_runtime_metadata}
                 if settings.agent_runtime_metadata
@@ -4114,12 +4167,17 @@ async def run_realtime_stt(
 
 def _discover_agent_choices(
     *,
-    agents_dir: Path | str = DEFAULT_AGENTS_DIR,
-    base_dir: Path = BASE_DIR,
+    agents_dir: Path | str | None = None,
+    base_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """Return discovered agent IDs and aliases for CLI help, failing safe on broken configs."""
+    resolved_agents_dir = DEFAULT_AGENTS_DIR if agents_dir is None else agents_dir
+    resolved_base_dir = BASE_DIR if base_dir is None else base_dir
     try:
-        return discover_agent_profiles(agents_dir=agents_dir, base_dir=base_dir).choices
+        return discover_agent_profiles(
+            agents_dir=resolved_agents_dir,
+            base_dir=resolved_base_dir,
+        ).choices
     except ConfigurationError:
         return ()
 
@@ -4397,28 +4455,33 @@ def _resolve_cli_agent_profile(
     args: argparse.Namespace,
     *,
     base_settings: Settings,
-    agents_dir: Path | str = DEFAULT_AGENTS_DIR,
-    base_dir: Path = BASE_DIR,
+    agents_dir: Path | str | None = None,
+    base_dir: Path | None = None,
 ) -> LoadedAgentProfile:
     """Resolve the selected CLI agent profile (`--agent` or `--agent-profile`)."""
+    resolved_agents_dir = DEFAULT_AGENTS_DIR if agents_dir is None else agents_dir
+    resolved_base_dir = BASE_DIR if base_dir is None else base_dir
     if args.agent_profile is not None:
         return load_agent_profile_from_file(
             args.agent_profile,
             base_settings=base_settings,
-            base_dir=base_dir,
+            base_dir=resolved_base_dir,
         )
 
-    registry = discover_agent_profiles(agents_dir=agents_dir, base_dir=base_dir)
+    registry = discover_agent_profiles(
+        agents_dir=resolved_agents_dir,
+        base_dir=resolved_base_dir,
+    )
     discovered = registry.resolve(args.agent)
     effective_profile = apply_default_env_overrides(
         discovered.profile,
         base_settings,
-        base_dir=base_dir,
+        base_dir=resolved_base_dir,
     )
     return load_agent_profile(
         effective_profile,
         base_settings=base_settings,
-        base_dir=base_dir,
+        base_dir=resolved_base_dir,
     )
 
 
@@ -4456,14 +4519,10 @@ def run(argv: Sequence[str] | None = None) -> int:
             args,
             base_settings=base_settings,
         )
-        if student is not None and loaded_agent_profile.profile.agent_id not in (
-            "sara",
-            "sara_post_admission",
-            "sara_creator_club",
-        ):
+        if student is not None and not loaded_agent_profile.profile.accepts_student_file:
             raise ConfigurationError(
-                f"Argument '--student-file' is only supported with Post-Admission Sara or Creator Club, "
-                f"not agent '{loaded_agent_profile.profile.agent_id}'."
+                f"Argument '--student-file' is not accepted by agent "
+                f"'{loaded_agent_profile.profile.agent_id}'."
             )
         settings = loaded_agent_profile.settings
     except ConfigurationError as exc:

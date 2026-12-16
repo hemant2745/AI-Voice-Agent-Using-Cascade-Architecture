@@ -2,10 +2,23 @@
   "agent_id": "sara_post_admission",
   "aliases": ["sara"],
   "agent_name": "Sara",
+  "mode_label": "Post-Admission",
   "prompt_path": "prompts/sara_system_prompt.txt",
+  "summary_prompt": "prompts/post_admission_summary_prompt.txt",
+  "context_fields": [
+    "student_id",
+    "full_name",
+    "university_name",
+    "program_name",
+    "counselor_name",
+    "mentor",
+    "documents"
+  ],
+  "close_on": ["wrong_person"],
+  "accepts_student_file": true,
+  "role_adapter": "post_admission",
   "runtime_metadata": {
     "role": "post_admission",
-    "mode_label": "Post-Admission",
     "enable_post_call_summary_llm": true
   }
 }

@@ -2,16 +2,21 @@
   "agent_id": "sara_creator_club",
   "aliases": ["creator_club"],
   "agent_name": "Sara",
+  "mode_label": "Creator Club",
   "prompt_path": "prompts/creator_club_system_prompt.txt",
+  "opening_greeting": "नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या मेरी बात {student_name} जी से हो रही है?",
+  "fallback_opening_greeting": "नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या आप अभी एक मिनट के लिए बात करने के लिए free हैं?",
+  "context_fields": ["student_name"],
+  "close_on": [],
+  "accepts_student_file": true,
+  "role_adapter": "generic",
+  "proactive_opening": true,
   "stt_language": "auto",
   "tts_language_mode": "auto",
+  "max_output_tokens": 220,
   "runtime_metadata": {
     "role": "creator_club",
-    "mode_label": "Creator Club",
     "purpose": "creator_club_onboarding_and_pitch",
-    "proactive_opening": true,
-    "student_name": "Aarav Sharma",
-    "opening_greeting": "नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या मेरी बात Aarav Sharma जी से हो रही है?",
-    "max_output_tokens": 220
+    "student_name": "Aarav Sharma"
   }
 }
