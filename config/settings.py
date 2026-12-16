@@ -164,6 +164,7 @@ class Settings:
     agent_context_fields: tuple[str, ...] = ()
     agent_close_on: tuple[str, ...] = ()
     agent_summary_prompt_path: Path | None = None
+    agent_summary_schema: str | None = None
     agent_accepts_student_file: bool = False
     agent_role_adapter: str | None = None
     agent_proactive_opening: bool = False

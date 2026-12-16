@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from config.settings import BASE_DIR
@@ -30,6 +32,7 @@ POST_ADMISSION_SUMMARY_PROMPT_PATH = Path("prompts/post_admission_summary_prompt
 VALID_IDENTITY_STATUSES = frozenset({"verified", "wrong_person", "unverified", "unknown"})
 VALID_INTEREST_STATUSES = frozenset({"interested", "not_interested", "unsure", "unknown"})
 VALID_SUMMARY_SOURCES = frozenset({"llm", "deterministic_fallback", "privacy_redacted"})
+VALID_SUMMARY_SCHEMAS = frozenset({"generic", "post_admission", "pre_counselling"})
 
 _ENVELOPE_LLM_REQUIRED_KEYS = frozenset(
     {
@@ -81,6 +84,69 @@ class SummaryMessage:
     workflow_stage: str | None = None
     interrupted: bool = False
     privacy_blocked: bool = False
+
+
+@dataclass(frozen=True)
+class GenericSummary:
+    """Structured summary section for generic profile-driven agents."""
+
+    identity_status: str
+    call_outcome: str
+    extracted_fields: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        frozen = MappingProxyType(dict(self.extracted_fields))
+        object.__setattr__(self, "extracted_fields", frozen)
+
+    def to_dict(self, *, secrets_to_redact: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Serialize generic summary section to a JSON-compatible dictionary."""
+        result: dict[str, Any] = {
+            "identity_status": self.identity_status,
+            "call_outcome": sanitize_text_for_storage(
+                self.call_outcome, secrets=secrets_to_redact
+            ),
+        }
+        for key, value in self.extracted_fields.items():
+            result[key] = _sanitize_generic_value(value, secrets_to_redact)
+        return result
+
+
+def _sanitize_generic_value(value: Any, secrets: tuple[str, ...]) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return sanitize_text_for_storage(value, secrets=secrets)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_generic_value(item, secrets) for item in value]
+    if isinstance(value, Mapping):
+        return {
+            str(k): _sanitize_generic_value(v, secrets)
+            for k, v in value.items()
+        }
+    return sanitize_text_for_storage(str(value), secrets=secrets)
+
+
+def _scrub_withheld_from_value(value: Any, withheld_values: Sequence[str]) -> Any:
+    """Recursively scrub unverified/wrong-person withheld context values from output fields."""
+    if not withheld_values:
+        return value
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        cleaned = value
+        for raw_secret in withheld_values:
+            needle = raw_secret.strip() if isinstance(raw_secret, str) else ""
+            if len(needle) > 3:
+                cleaned = re.sub(re.escape(needle), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_scrub_withheld_from_value(item, withheld_values) for item in value]
+    if isinstance(value, Mapping):
+        return {
+            str(k): _scrub_withheld_from_value(v, withheld_values)
+            for k, v in value.items()
+        }
+    return value
 
 
 @dataclass(frozen=True)
@@ -179,25 +245,45 @@ class PostCallSummary:
     summary_source: str
     pre_counselling: PreCounsellingSummary | None = None
     post_admission: PostAdmissionSummary | None = None
+    details: GenericSummary | None = None
+    summary_schema: str | None = None
 
     def __post_init__(self) -> None:
         if self.summary_source not in VALID_SUMMARY_SOURCES:
             raise SummaryValidationError(f"Invalid summary_source: {self.summary_source!r}")
-        mode_key = resolve_agent_mode_key(self.agent_id)
-        if mode_key == "pre_counselling":
-            if self.pre_counselling is None or self.post_admission is not None:
+        schema = resolve_summary_schema(self.agent_id, summary_schema=self.summary_schema)
+        object.__setattr__(self, "summary_schema", schema)
+        if schema == "pre_counselling":
+            if (
+                self.pre_counselling is None
+                or self.post_admission is not None
+                or self.details is not None
+            ):
                 raise SummaryValidationError(
                     "Pre-Counselling summary must populate only 'pre_counselling'."
                 )
-        else:
-            if self.post_admission is None or self.pre_counselling is not None:
+        elif schema == "post_admission":
+            if (
+                self.post_admission is None
+                or self.pre_counselling is not None
+                or self.details is not None
+            ):
                 raise SummaryValidationError(
                     "Post-Admission summary must populate only 'post_admission'."
+                )
+        else:
+            if (
+                self.details is None
+                or self.pre_counselling is not None
+                or self.post_admission is not None
+            ):
+                raise SummaryValidationError(
+                    "Generic summary must populate only 'details'."
                 )
 
     def to_dict(self, *, secrets_to_redact: tuple[str, ...] = ()) -> dict[str, Any]:
         """Convert envelope and active mode section into a JSON-compatible dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "call_id": self.call_id,
             "agent_id": self.agent_id,
             "agent_name": self.agent_name,
@@ -228,6 +314,9 @@ class PostCallSummary:
                 else None
             ),
         }
+        if self.details is not None:
+            payload["details"] = self.details.to_dict(secrets_to_redact=secrets_to_redact)
+        return payload
 
     def to_json(self, *, secrets_to_redact: tuple[str, ...] = ()) -> str:
         """Serialize summary to formatted UTF-8 JSON."""
@@ -238,23 +327,50 @@ class PostCallSummary:
         )
 
 
-def resolve_agent_mode_key(agent_id: str) -> str:
-    """Map supported agent IDs to canonical mode keys ('pre_counselling' | 'post_admission')."""
+def resolve_summary_schema(
+    agent_id: str,
+    *,
+    summary_schema: str | None = None,
+) -> str:
+    """Resolve summary schema ('pre_counselling' | 'post_admission' | 'generic')."""
+    if isinstance(summary_schema, str) and summary_schema.strip():
+        cleaned = summary_schema.strip().lower()
+        if cleaned not in VALID_SUMMARY_SCHEMAS:
+            raise SummaryValidationError(
+                f"Unsupported summary_schema: {summary_schema!r}"
+            )
+        return cleaned
     normalized = (agent_id or "").strip().lower()
     if normalized == PRE_COUNSELLING_AGENT_ID:
         return "pre_counselling"
     if normalized in POST_ADMISSION_AGENT_IDS:
         return "post_admission"
-    raise SummaryValidationError(f"Unsupported agent_id for post-call summary: {agent_id!r}")
+    return "generic"
 
 
-def resolve_agent_mode_label(agent_id: str) -> str:
-    """Return human-readable mode label for a supported agent ID."""
-    return (
-        "Pre-Counselling"
-        if resolve_agent_mode_key(agent_id) == "pre_counselling"
-        else "Post-Admission"
-    )
+def resolve_agent_mode_key(agent_id: str) -> str:
+    """Map supported agent IDs to canonical mode keys ('pre_counselling' | 'post_admission' | 'generic')."""
+    return resolve_summary_schema(agent_id)
+
+
+def resolve_agent_mode_label(
+    agent_id: str,
+    *,
+    summary_schema: str | None = None,
+    mode_label: str | None = None,
+) -> str:
+    """Return human-readable mode label for a configured agent."""
+    if isinstance(mode_label, str) and mode_label.strip():
+        return mode_label.strip()
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
+    if schema == "pre_counselling":
+        return "Pre-Counselling"
+    if schema == "post_admission":
+        return "Post-Admission"
+    cleaned_id = (agent_id or "").strip()
+    if cleaned_id:
+        return " ".join(part.capitalize() for part in cleaned_id.split("_") if part)
+    return "Voice Agent"
 
 
 def _redact_optional(value: str | None, secrets: tuple[str, ...]) -> str | None:
@@ -342,6 +458,9 @@ def parse_llm_summary_json(
     identity_verified: bool = False,
     summary_generated_at: str | None = None,
     secrets_to_redact: tuple[str, ...] = (),
+    summary_schema: str | None = None,
+    agent_mode_label: str | None = None,
+    withheld_values: Sequence[str] = (),
 ) -> PostCallSummary:
     """Strictly parse and validate LLM-generated summary JSON into `PostCallSummary`."""
     if not isinstance(raw_json, str) or not raw_json.strip():
@@ -354,10 +473,18 @@ def parse_llm_summary_json(
     if not isinstance(parsed, dict):
         raise SummaryValidationError("LLM summary JSON root must be an object.")
 
-    mode_key = resolve_agent_mode_key(agent_id)
-    agent_mode = resolve_agent_mode_label(agent_id)
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
+    agent_mode = resolve_agent_mode_label(
+        agent_id,
+        summary_schema=schema,
+        mode_label=agent_mode_label,
+    )
 
-    if mode_key == "pre_counselling":
+    pre_section: PreCounsellingSummary | None = None
+    post_section: PostAdmissionSummary | None = None
+    details_section: GenericSummary | None = None
+
+    if schema == "pre_counselling":
         if "post_admission" in parsed and parsed["post_admission"] is not None:
             raise SummaryValidationError(
                 "Pre-Counselling summary must not include a populated 'post_admission' section."
@@ -391,8 +518,7 @@ def parse_llm_summary_json(
             not_interested_reason=_optional_str(section_raw, "not_interested_reason"),
             call_outcome=_require_str(section_raw, "call_outcome"),
         )
-        post_section = None
-    else:
+    elif schema == "post_admission":
         if "pre_counselling" in parsed and parsed["pre_counselling"] is not None:
             raise SummaryValidationError(
                 "Post-Admission summary must not include a populated 'pre_counselling' section."
@@ -440,7 +566,65 @@ def parse_llm_summary_json(
                 issues_or_concerns=_require_str_list(section_raw, "issues_or_concerns"),
                 next_action=_optional_str(section_raw, "next_action"),
             )
-        pre_section = None
+    else:
+        missing_env = sorted(_ENVELOPE_LLM_REQUIRED_KEYS - set(parsed.keys()))
+        if missing_env:
+            raise SummaryValidationError(
+                f"Missing required keys in generic summary envelope: {missing_env}"
+            )
+        raw_details = parsed.get("details")
+        if raw_details is not None and not isinstance(raw_details, dict):
+            raise SummaryValidationError("'details' must be a JSON object when provided.")
+        extra_root = {
+            k: v
+            for k, v in parsed.items()
+            if k not in _ENVELOPE_LLM_REQUIRED_KEYS
+            and k not in {"details", "pre_counselling", "post_admission"}
+        }
+        detail_source: dict[str, Any] = dict(raw_details) if isinstance(raw_details, dict) else {}
+        for k, v in extra_root.items():
+            detail_source.setdefault(k, v)
+
+        raw_id_status = detail_source.get("identity_status")
+        if isinstance(raw_id_status, str) and raw_id_status.strip().lower() in VALID_IDENTITY_STATUSES:
+            identity_status = raw_id_status.strip().lower()
+        else:
+            identity_status = "verified" if identity_verified else "unverified"
+        if not identity_verified and identity_status == "verified":
+            identity_status = "unverified"
+
+        raw_outcome = detail_source.get("call_outcome")
+        call_outcome = (
+            raw_outcome.strip()
+            if isinstance(raw_outcome, str) and raw_outcome.strip()
+            else f"Call ended with status: {call_status}"
+        )
+        extracted = {
+            k: _scrub_withheld_from_value(v, withheld_values) if not identity_verified else v
+            for k, v in detail_source.items()
+            if k not in {"identity_status", "call_outcome"}
+        }
+        details_section = GenericSummary(
+            identity_status=identity_status,
+            call_outcome=(
+                str(_scrub_withheld_from_value(call_outcome, withheld_values))
+                if not identity_verified
+                else call_outcome
+            ),
+            extracted_fields=extracted,
+        )
+
+    conv_summary = _require_str(parsed, "conversation_summary")
+    key_points = _require_str_list(parsed, "key_points")
+    follow_up_details = _optional_str(parsed, "follow_up_details")
+    if withheld_values and not identity_verified:
+        conv_summary = str(_scrub_withheld_from_value(conv_summary, withheld_values))
+        key_points = tuple(_scrub_withheld_from_value(list(key_points), withheld_values))
+        follow_up_details = (
+            str(_scrub_withheld_from_value(follow_up_details, withheld_values))
+            if follow_up_details is not None
+            else None
+        )
 
     summary = PostCallSummary(
         call_id=call_id,
@@ -451,14 +635,16 @@ def parse_llm_summary_json(
         call_ended_at=call_ended_at,
         call_status=call_status,
         call_duration_seconds=max(0.0, float(call_duration_seconds)),
-        conversation_summary=_require_str(parsed, "conversation_summary"),
-        key_points=_require_str_list(parsed, "key_points"),
+        conversation_summary=conv_summary,
+        key_points=key_points,
         follow_up_required=_require_bool(parsed, "follow_up_required"),
-        follow_up_details=_optional_str(parsed, "follow_up_details"),
+        follow_up_details=follow_up_details,
         summary_generated_at=summary_generated_at or utc_now_iso(),
         summary_source="llm",
         pre_counselling=pre_section,
         post_admission=post_section,
+        details=details_section,
+        summary_schema=schema,
     )
     # Round-trip through secret redaction to ensure no secrets survive in fields.
     if secrets_to_redact:
@@ -512,8 +698,70 @@ def parse_llm_summary_json(
                 if post_section is not None
                 else None
             ),
+            details=(
+                GenericSummary(
+                    identity_status=details_section.identity_status,
+                    call_outcome=redacted["details"]["call_outcome"],
+                    extracted_fields={
+                        k: v
+                        for k, v in redacted["details"].items()
+                        if k not in {"identity_status", "call_outcome"}
+                    },
+                )
+                if details_section is not None
+                else None
+            ),
+            summary_schema=schema,
         )
     return summary
+
+
+def _build_section_stub(
+    *,
+    schema: str,
+    identity_status: str,
+    call_outcome: str,
+) -> tuple[PreCounsellingSummary | None, PostAdmissionSummary | None, GenericSummary | None]:
+    if schema == "pre_counselling":
+        return (
+            PreCounsellingSummary(
+                identity_status=identity_status,
+                course_discussed=None,
+                interest_status="unknown",
+                questions_or_info_requested=(),
+                assigned_counsellor=None,
+                preferred_callback_time=None,
+                not_interested_reason=None,
+                call_outcome=call_outcome,
+            ),
+            None,
+            None,
+        )
+    if schema == "post_admission":
+        return (
+            None,
+            PostAdmissionSummary(
+                identity_status=identity_status,
+                university_name=None,
+                program_name=None,
+                onboarding_progress=None,
+                documents_discussed=(),
+                documents_pending=(),
+                mentor_details=None,
+                student_feedback=None,
+                issues_or_concerns=(),
+                next_action=None,
+            ),
+            None,
+        )
+    return (
+        None,
+        None,
+        GenericSummary(
+            identity_status=identity_status,
+            call_outcome=call_outcome,
+        ),
+    )
 
 
 def build_empty_call_summary(
@@ -526,38 +774,22 @@ def build_empty_call_summary(
     call_status: str,
     call_duration_seconds: float,
     summary_generated_at: str | None = None,
+    summary_schema: str | None = None,
+    agent_mode_label: str | None = None,
 ) -> PostCallSummary:
     """Build deterministic summary when no meaningful conversation occurred."""
-    mode_key = resolve_agent_mode_key(agent_id)
-    agent_mode = resolve_agent_mode_label(agent_id)
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
+    agent_mode = resolve_agent_mode_label(
+        agent_id,
+        summary_schema=schema,
+        mode_label=agent_mode_label,
+    )
     ts = summary_generated_at or utc_now_iso()
-
-    if mode_key == "pre_counselling":
-        pre = PreCounsellingSummary(
-            identity_status="unknown",
-            course_discussed=None,
-            interest_status="unknown",
-            questions_or_info_requested=(),
-            assigned_counsellor=None,
-            preferred_callback_time=None,
-            not_interested_reason=None,
-            call_outcome="No conversation occurred",
-        )
-        post = None
-    else:
-        pre = None
-        post = PostAdmissionSummary(
-            identity_status="unknown",
-            university_name=None,
-            program_name=None,
-            onboarding_progress=None,
-            documents_discussed=(),
-            documents_pending=(),
-            mentor_details=None,
-            student_feedback=None,
-            issues_or_concerns=(),
-            next_action=None,
-        )
+    pre, post, details = _build_section_stub(
+        schema=schema,
+        identity_status="unknown",
+        call_outcome="No conversation occurred",
+    )
 
     return PostCallSummary(
         call_id=call_id,
@@ -576,6 +808,8 @@ def build_empty_call_summary(
         summary_source="deterministic_fallback",
         pre_counselling=pre,
         post_admission=post,
+        details=details,
+        summary_schema=schema,
     )
 
 
@@ -589,38 +823,22 @@ def build_wrong_person_summary(
     call_status: str,
     call_duration_seconds: float,
     summary_generated_at: str | None = None,
+    summary_schema: str | None = None,
+    agent_mode_label: str | None = None,
 ) -> PostCallSummary:
     """Build privacy-redacted deterministic summary when wrong person was reached."""
-    mode_key = resolve_agent_mode_key(agent_id)
-    agent_mode = resolve_agent_mode_label(agent_id)
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
+    agent_mode = resolve_agent_mode_label(
+        agent_id,
+        summary_schema=schema,
+        mode_label=agent_mode_label,
+    )
     ts = summary_generated_at or utc_now_iso()
-
-    if mode_key == "pre_counselling":
-        pre = PreCounsellingSummary(
-            identity_status="wrong_person",
-            course_discussed=None,
-            interest_status="unknown",
-            questions_or_info_requested=(),
-            assigned_counsellor=None,
-            preferred_callback_time=None,
-            not_interested_reason=None,
-            call_outcome="Closed after wrong-person detection",
-        )
-        post = None
-    else:
-        pre = None
-        post = PostAdmissionSummary(
-            identity_status="wrong_person",
-            university_name=None,
-            program_name=None,
-            onboarding_progress=None,
-            documents_discussed=(),
-            documents_pending=(),
-            mentor_details=None,
-            student_feedback=None,
-            issues_or_concerns=(),
-            next_action=None,
-        )
+    pre, post, details = _build_section_stub(
+        schema=schema,
+        identity_status="wrong_person",
+        call_outcome="Closed after wrong-person detection",
+    )
 
     return PostCallSummary(
         call_id=call_id,
@@ -641,6 +859,8 @@ def build_wrong_person_summary(
         summary_source="privacy_redacted",
         pre_counselling=pre,
         post_admission=post,
+        details=details,
+        summary_schema=schema,
     )
 
 
@@ -655,39 +875,23 @@ def build_fallback_summary(
     call_duration_seconds: float,
     identity_verified: bool = False,
     summary_generated_at: str | None = None,
+    summary_schema: str | None = None,
+    agent_mode_label: str | None = None,
 ) -> PostCallSummary:
     """Build conservative deterministic fallback when LLM summary generation fails."""
-    mode_key = resolve_agent_mode_key(agent_id)
-    agent_mode = resolve_agent_mode_label(agent_id)
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
+    agent_mode = resolve_agent_mode_label(
+        agent_id,
+        summary_schema=schema,
+        mode_label=agent_mode_label,
+    )
     ts = summary_generated_at or utc_now_iso()
     identity_status = "verified" if identity_verified else "unverified"
-
-    if mode_key == "pre_counselling":
-        pre = PreCounsellingSummary(
-            identity_status=identity_status,
-            course_discussed=None,
-            interest_status="unknown",
-            questions_or_info_requested=(),
-            assigned_counsellor=None,
-            preferred_callback_time=None,
-            not_interested_reason=None,
-            call_outcome=f"Call ended with status: {call_status}",
-        )
-        post = None
-    else:
-        pre = None
-        post = PostAdmissionSummary(
-            identity_status=identity_status,
-            university_name=None,
-            program_name=None,
-            onboarding_progress=None,
-            documents_discussed=(),
-            documents_pending=(),
-            mentor_details=None,
-            student_feedback=None,
-            issues_or_concerns=(),
-            next_action=None,
-        )
+    pre, post, details = _build_section_stub(
+        schema=schema,
+        identity_status=identity_status,
+        call_outcome=f"Call ended with status: {call_status}",
+    )
 
     return PostCallSummary(
         call_id=call_id,
@@ -708,6 +912,8 @@ def build_fallback_summary(
         summary_source="deterministic_fallback",
         pre_counselling=pre,
         post_admission=post,
+        details=details,
+        summary_schema=schema,
     )
 
 
@@ -766,7 +972,9 @@ def _build_summary_prompt_input(
     secrets_to_redact: tuple[str, ...],
     final_stage: str | None = None,
     workflow_progress: Mapping[str, Any] | None = None,
+    summary_schema: str | None = None,
 ) -> str:
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
     payload: dict[str, Any] = {
         "call_id": call_id,
         "agent_id": agent_id,
@@ -792,7 +1000,7 @@ def _build_summary_prompt_input(
             if v is not None
         }
     if (
-        resolve_agent_mode_key(agent_id) != "pre_counselling"
+        schema == "post_admission"
         and identity_verified
         and (final_stage or workflow_progress)
     ):
@@ -830,8 +1038,7 @@ def _enforce_post_admission_summary_consistency(
 ) -> PostCallSummary:
     """Enforce Python-authoritative Post-Admission mentor, document, and progress rules."""
     if (
-        resolve_agent_mode_key(summary.agent_id) == "pre_counselling"
-        or wrong_person_detected
+        wrong_person_detected
         or not identity_verified
         or summary.post_admission is None
     ):
@@ -990,10 +1197,18 @@ async def generate_post_call_summary(
     base_dir: Path = BASE_DIR,
     final_stage: str | None = None,
     workflow_progress: Mapping[str, Any] | None = None,
+    summary_schema: str | None = None,
+    agent_mode_label: str | None = None,
+    summary_prompt_path: Path | str | None = None,
+    withheld_values: Sequence[str] = (),
 ) -> PostCallSummary:
     """Generate a validated post-call summary without mutating live conversation history."""
-    mode_key = resolve_agent_mode_key(agent_id)
-    agent_mode = resolve_agent_mode_label(agent_id)
+    schema = resolve_summary_schema(agent_id, summary_schema=summary_schema)
+    agent_mode = resolve_agent_mode_label(
+        agent_id,
+        summary_schema=schema,
+        mode_label=agent_mode_label,
+    )
     ts = summary_generated_at or utc_now_iso()
 
     if wrong_person_detected:
@@ -1006,9 +1221,24 @@ async def generate_post_call_summary(
             call_status=call_status,
             call_duration_seconds=call_duration_seconds,
             summary_generated_at=ts,
+            summary_schema=schema,
+            agent_mode_label=agent_mode,
         )
 
-    safe_messages = _normalize_messages(messages, secrets_to_redact=secrets_to_redact)
+    effective_secrets = tuple(secrets_to_redact)
+    active_withheld = tuple(withheld_values) if not identity_verified else ()
+    raw_messages = _normalize_messages(messages, secrets_to_redact=effective_secrets)
+    safe_messages = [
+        SummaryMessage(
+            speaker=m.speaker,
+            text=str(_scrub_withheld_from_value(m.text, active_withheld)),
+            turn_number=m.turn_number,
+            workflow_stage=m.workflow_stage,
+            interrupted=m.interrupted,
+            privacy_blocked=m.privacy_blocked,
+        )
+        for m in raw_messages
+    ]
     if not safe_messages:
         return build_empty_call_summary(
             call_id=call_id,
@@ -1019,6 +1249,8 @@ async def generate_post_call_summary(
             call_status=call_status,
             call_duration_seconds=call_duration_seconds,
             summary_generated_at=ts,
+            summary_schema=schema,
+            agent_mode_label=agent_mode,
         )
 
     if llm_complete is None:
@@ -1032,6 +1264,8 @@ async def generate_post_call_summary(
             call_duration_seconds=call_duration_seconds,
             identity_verified=identity_verified,
             summary_generated_at=ts,
+            summary_schema=schema,
+            agent_mode_label=agent_mode,
         )
         return _enforce_post_admission_summary_consistency(
             summary,
@@ -1040,14 +1274,20 @@ async def generate_post_call_summary(
             call_status=call_status,
             final_stage=final_stage,
             workflow_progress=workflow_progress,
-            authorized_context=authorized_context,
+            authorized_context=authorized_context if identity_verified else None,
         )
 
-    prompt_path = (
-        PRE_COUNSELLING_SUMMARY_PROMPT_PATH
-        if mode_key == "pre_counselling"
-        else POST_ADMISSION_SUMMARY_PROMPT_PATH
-    )
+    if summary_prompt_path is not None:
+        prompt_path = summary_prompt_path
+    elif schema == "pre_counselling":
+        prompt_path = PRE_COUNSELLING_SUMMARY_PROMPT_PATH
+    elif schema == "post_admission":
+        prompt_path = POST_ADMISSION_SUMMARY_PROMPT_PATH
+    else:
+        raise SummaryValidationError(
+            f"Summary prompt path is required for generic summary generation (agent_id={agent_id!r})."
+        )
+
     loaded_prompt = load_agent_prompt(prompt_path, base_dir=base_dir)
     request = LLMRequest(
         user_text=_build_summary_prompt_input(
@@ -1057,10 +1297,11 @@ async def generate_post_call_summary(
             call_status=call_status,
             identity_verified=identity_verified,
             messages=safe_messages,
-            authorized_context=authorized_context,
-            secrets_to_redact=secrets_to_redact,
+            authorized_context=authorized_context if identity_verified else None,
+            secrets_to_redact=effective_secrets,
             final_stage=final_stage,
             workflow_progress=workflow_progress,
+            summary_schema=schema,
         ),
         system_instruction=loaded_prompt.text,
         history=(),
@@ -1080,7 +1321,10 @@ async def generate_post_call_summary(
             call_duration_seconds=call_duration_seconds,
             identity_verified=identity_verified,
             summary_generated_at=ts,
-            secrets_to_redact=secrets_to_redact,
+            secrets_to_redact=effective_secrets,
+            summary_schema=schema,
+            agent_mode_label=agent_mode,
+            withheld_values=active_withheld,
         )
         return _enforce_post_admission_summary_consistency(
             summary,
@@ -1089,7 +1333,7 @@ async def generate_post_call_summary(
             call_status=call_status,
             final_stage=final_stage,
             workflow_progress=workflow_progress,
-            authorized_context=authorized_context,
+            authorized_context=authorized_context if identity_verified else None,
         )
     except asyncio.CancelledError:
         raise
@@ -1104,6 +1348,8 @@ async def generate_post_call_summary(
             call_duration_seconds=call_duration_seconds,
             identity_verified=identity_verified,
             summary_generated_at=ts,
+            summary_schema=schema,
+            agent_mode_label=agent_mode,
         )
         return _enforce_post_admission_summary_consistency(
             summary,
@@ -1112,7 +1358,7 @@ async def generate_post_call_summary(
             call_status=call_status,
             final_stage=final_stage,
             workflow_progress=workflow_progress,
-            authorized_context=authorized_context,
+            authorized_context=authorized_context if identity_verified else None,
         )
 
 

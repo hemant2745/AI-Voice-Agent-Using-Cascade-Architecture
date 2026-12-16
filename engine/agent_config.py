@@ -29,6 +29,7 @@ DEFAULT_SARA_PROFILE_PATH = Path("agents/sara_post_admission_profile.json")
 logger = logging.getLogger("college_vidya_agent.engine.agent_config")
 VALID_CLOSE_ON_VALUES: frozenset[str] = frozenset({"not_interested", "wrong_person"})
 VALID_ROLE_ADAPTERS: frozenset[str] = frozenset({"generic", "post_admission", "pre_counselling"})
+VALID_SUMMARY_SCHEMAS: frozenset[str] = frozenset({"generic", "post_admission", "pre_counselling"})
 ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
     {
         "agent_id",
@@ -41,6 +42,7 @@ ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
         "context_fields",
         "close_on",
         "summary_prompt",
+        "summary_schema",
         "accepts_student_file",
         "role_adapter",
         "proactive_opening",
@@ -90,6 +92,7 @@ class AgentProfile:
     context_fields: tuple[str, ...] = ()
     close_on: tuple[str, ...] = ()
     summary_prompt: Path | str | None = None
+    summary_schema: str | None = None
     accepts_student_file: bool = False
     role_adapter: str | None = None
     proactive_opening: bool = False
@@ -171,6 +174,12 @@ class AgentProfile:
             self,
             "role_adapter",
             cleaned_adapter.lower() if cleaned_adapter is not None else None,
+        )
+        cleaned_summary_schema = _clean_optional_str(self.summary_schema, "summary_schema")
+        object.__setattr__(
+            self,
+            "summary_schema",
+            cleaned_summary_schema.lower() if cleaned_summary_schema is not None else None,
         )
 
         if self.max_output_tokens is not None and (
@@ -489,6 +498,12 @@ def validate_agent_profile(
             f"Invalid role_adapter '{profile.role_adapter}' for agent '{profile.agent_id}'. "
             f"Must be one of: {allowed_adapters}."
         )
+    if profile.summary_schema is not None and profile.summary_schema not in VALID_SUMMARY_SCHEMAS:
+        allowed_schemas = ", ".join(sorted(VALID_SUMMARY_SCHEMAS))
+        raise ConfigurationError(
+            f"Invalid summary_schema '{profile.summary_schema}' for agent '{profile.agent_id}'. "
+            f"Must be one of: {allowed_schemas}."
+        )
 
     resolve_summary_prompt_path(
         profile.summary_prompt,
@@ -593,6 +608,7 @@ def apply_agent_profile_to_settings(
         "agent_context_fields": profile.context_fields,
         "agent_close_on": profile.close_on,
         "agent_summary_prompt_path": summary_prompt_path,
+        "agent_summary_schema": profile.summary_schema,
         "agent_accepts_student_file": profile.accepts_student_file,
         "agent_role_adapter": profile.role_adapter,
         "agent_proactive_opening": effective_proactive,
@@ -768,6 +784,7 @@ def parse_agent_profile_payload(
         context_fields=payload.get("context_fields"),
         close_on=payload.get("close_on"),
         summary_prompt=summary_prompt_val,
+        summary_schema=_clean_optional_str(payload.get("summary_schema"), "summary_schema"),
         accepts_student_file=accepts_student_file,
         role_adapter=_clean_optional_str(payload.get("role_adapter"), "role_adapter"),
         proactive_opening=proactive_opening,

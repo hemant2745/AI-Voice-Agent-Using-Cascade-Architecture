@@ -38,7 +38,6 @@ from conversation.filters import (
 from conversation.sentence_splitter import IncrementalSentenceSplitter
 from conversation.state import ConversationState, ConversationStateManager
 from engine.conversation_engine import compose_system_instruction
-from engine.post_call_summary import resolve_agent_mode_key
 from engine import (
     DEFAULT_AGENT_ID,
     DEFAULT_AGENTS_DIR,
@@ -50,6 +49,7 @@ from engine import (
     PreCounsellingAdapter,
     SummaryMessage,
     TurnRoleAdapter,
+    WorkflowRoleAdapter,
     apply_context_to_settings,
     apply_default_env_overrides,
     discover_agent_profiles,
@@ -60,6 +60,7 @@ from engine import (
     load_agent_profile_from_file,
     load_agent_prompt,
     load_context_file,
+    resolve_summary_schema,
     validate_student_and_context_compatibility,
 )
 from llm import (
@@ -2333,27 +2334,19 @@ def _resolve_runtime_agent_id(
     student: StudentContext | None = None,
     workflow: PostAdmissionWorkflow | None = None,
 ) -> str | None:
-    """Resolve explicit Sara agent_id, returning None for GENERAL/custom non-Sara adapters."""
-    if (
-        active_role_adapter is not None
-        and workflow is None
-        and not isinstance(
-            active_role_adapter, (PostAdmissionContextAdapter, PreCounsellingAdapter)
+    """Resolve agent_id for post-call summary generation when `summary_prompt` is configured."""
+    if getattr(settings, "agent_summary_prompt_path", None) is not None:
+        raw_id = (getattr(settings, "agent_id", "") or "").strip()
+        return raw_id or DEFAULT_AGENT_ID
+
+    # Preserve post-admission summary for tests/callers passing bare Settings + workflow/student
+    if getattr(settings, "agent_role_adapter", None) is None and (
+        isinstance(
+            active_role_adapter,
+            (PostAdmissionContextAdapter, WorkflowRoleAdapter, PostAdmissionWorkflow),
         )
-    ):
-        return None
-
-    raw_id = (getattr(settings, "agent_id", "") or "").strip().lower()
-    if raw_id == "sara_pre_counselling" or (
-        settings.agent_runtime_metadata.get("role") == "pre_counselling"
-    ):
-        return "sara_pre_counselling"
-
-    if (
-        raw_id in ("sara", "sara_post_admission")
-        or student is not None
+        or (student is not None and active_role_adapter is None)
         or workflow is not None
-        or isinstance(active_role_adapter, PostAdmissionContextAdapter)
     ):
         return "sara_post_admission"
 
@@ -2414,12 +2407,32 @@ async def _finalize_and_export_post_call_summary(
         )
         if agent_id is None:
             return None
-        mode_key = resolve_agent_mode_key(agent_id)
 
-        if mode_key == "pre_counselling":
+        configured_schema = getattr(settings, "agent_summary_schema", None)
+        if configured_schema is None and getattr(settings, "agent_summary_prompt_path", None) is None:
+            configured_schema = "post_admission"
+        summary_schema = resolve_summary_schema(agent_id, summary_schema=configured_schema)
+        summary_prompt_path = getattr(settings, "agent_summary_prompt_path", None)
+        context_fields = getattr(settings, "agent_context_fields", ()) or ()
+        meta_map = (
+            settings.agent_runtime_metadata
+            if isinstance(settings.agent_runtime_metadata, Mapping)
+            else {}
+        )
+
+        withheld_values: list[str] = []
+        if summary_schema == "pre_counselling":
             summary_verified = False
             authorized_context = None
-        else:
+            for field_name in context_fields:
+                if field_name in ("student_name", "full_name"):
+                    continue
+                val = meta_map.get(field_name)
+                if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                    cleaned = str(val).strip()
+                    if cleaned:
+                        withheld_values.append(cleaned)
+        elif summary_schema == "post_admission":
             summary_verified = bool(identity_verified and not wrong_person_detected)
             authorized_context = (
                 {
@@ -2445,6 +2458,25 @@ async def _finalize_and_export_post_call_summary(
                 if summary_verified and student_obj is not None
                 else None
             )
+        else:
+            summary_verified = bool(identity_verified and not wrong_person_detected)
+            if summary_verified:
+                allowed_ctx: dict[str, Any] = {}
+                for field_name in context_fields:
+                    val = meta_map.get(field_name)
+                    if val is not None and not isinstance(val, bool) and str(val).strip():
+                        allowed_ctx[field_name] = val
+                authorized_context = allowed_ctx or None
+            else:
+                authorized_context = None
+                for field_name in context_fields:
+                    if field_name in ("student_name", "full_name"):
+                        continue
+                    val = meta_map.get(field_name)
+                    if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                        cleaned = str(val).strip()
+                        if cleaned:
+                            withheld_values.append(cleaned)
 
         effective_call_status = call_status
         if wrong_person_detected:
@@ -2472,14 +2504,19 @@ async def _finalize_and_export_post_call_summary(
                 for rec in records
             ]
 
-            llm_enabled = bool(
-                settings.agent_runtime_metadata.get("enable_post_call_summary_llm") is True
+            explicit_llm_flag = settings.agent_runtime_metadata.get(
+                "enable_post_call_summary_llm"
+            )
+            llm_enabled = (
+                explicit_llm_flag
+                if isinstance(explicit_llm_flag, bool)
+                else (summary_prompt_path is not None)
             )
             eligible_for_llm = (
                 llm_enabled
                 and not wrong_person_detected
                 and bool(summary_messages)
-                and (mode_key == "pre_counselling" or summary_verified)
+                and (summary_schema != "post_admission" or summary_verified)
             )
             if eligible_for_llm:
                 try:
@@ -2518,6 +2555,10 @@ async def _finalize_and_export_post_call_summary(
             secrets_to_redact=secrets_to_redact,
             final_stage=final_stage,
             workflow_progress=workflow_progress,
+            summary_schema=summary_schema,
+            agent_mode_label=getattr(settings, "agent_mode_label", None),
+            summary_prompt_path=summary_prompt_path,
+            withheld_values=tuple(withheld_values),
         )
         out_path = export_post_call_summary_json(
             summary,
@@ -3832,6 +3873,9 @@ async def run_realtime_stt(
     call_started_at = utc_now_iso()
     session_started_mono = time.monotonic()
     storage_ready = False
+    is_post_admission_call = (
+        (student is not None and use_post_admission_adapter) or workflow is not None
+    )
     try:
         init_res = await active_storage.initialize()
         if init_res.ok:
@@ -3839,7 +3883,7 @@ async def run_realtime_stt(
                 session_id=session_id,
                 mode=(
                     CallMode.POST_ADMISSION
-                    if (student is not None or workflow is not None)
+                    if is_post_admission_call
                     else CallMode.GENERAL
                 ),
                 identity_verified=False,

@@ -10,6 +10,7 @@ from engine.agent_config import format_opening_greeting
 from engine.conversation_engine import PreparedTurn, guard_template_placeholders
 from security import (
     InputGateAction,
+    InputGateResult,
     InputSecurityGate,
     OutputGateResult,
     OutputSecurityGate,
@@ -123,6 +124,8 @@ _IDENTITY_CONFIRM_RE = re.compile(
 
 
 _EXPLICIT_WRONG_PERSON_IDENTITY_HINTS = (
+    "not me",
+    "this is not",
     "wrong number",
     "wrong person",
     "galat number",
@@ -433,9 +436,16 @@ class GenericRoleAdapter:
         if self.is_call_closed:
             return PreparedTurn(
                 user_text=cleaned,
+                runtime_context=self._build_runtime_context(),
+                forced_reply=(
+                    self._wrong_person_reply
+                    if self.wrong_person_detected and self._require_identity_verification
+                    else None
+                ),
                 call_closed=True,
                 wrong_person_detected=self.wrong_person_detected,
                 stage_label=self._stage,
+                skip_history_commit=self.wrong_person_detected or not self.identity_verified,
             )
 
         intent = classify_user_close_intent(
@@ -463,18 +473,47 @@ class GenericRoleAdapter:
             and not has_explicit_identity_hint
         )
 
-        awaiting_identity = (
-            self._require_identity_verification
-            and not self._security_state.identity_verified
+        if (
+            bypass_identity_match_for_non_identity_intent
+            and not self._security_state.locked_down
             and not self._security_state.wrong_person_detected
-            and not bypass_identity_match_for_non_identity_intent
-        )
-        gate_res = self._input_gate.evaluate(
-            cleaned,
-            self._security_state,
-            awaiting_identity=awaiting_identity,
-            on_history_reset=self._on_history_reset,
-        )
+        ):
+            gate_res = InputGateResult(
+                action=InputGateAction.ALLOW,
+                identity_verified=self._security_state.identity_verified,
+                wrong_person_detected=False,
+                locked_down=False,
+                reset_history_required=False,
+            )
+        else:
+            awaiting_identity = (
+                self._require_identity_verification
+                and not self._security_state.identity_verified
+                and not self._security_state.wrong_person_detected
+            )
+            gate_res = self._input_gate.evaluate(
+                cleaned,
+                self._security_state,
+                awaiting_identity=awaiting_identity,
+                on_history_reset=self._on_history_reset,
+            )
+            if (
+                self._require_identity_verification
+                and self._security_state.identity_verified
+                and gate_res.action != InputGateAction.WRONG_PERSON
+                and self._input_gate.classify_identity(cleaned) == "wrong_person"
+            ):
+                self._security_state.lock_down_wrong_person()
+                if self._on_history_reset is not None:
+                    self._on_history_reset()
+                gate_res = InputGateResult(
+                    action=InputGateAction.WRONG_PERSON,
+                    identity_verified=False,
+                    wrong_person_detected=True,
+                    locked_down=True,
+                    reset_history_required=True,
+                    reason="post_verification_wrong_person",
+                )
 
         # Fail closed: if no student target name exists, identity can never be confirmed.
         if self._require_identity_verification and not self._target_names:

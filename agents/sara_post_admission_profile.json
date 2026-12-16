@@ -5,6 +5,7 @@
   "mode_label": "Post-Admission",
   "prompt_path": "prompts/sara_system_prompt.txt",
   "summary_prompt": "prompts/post_admission_summary_prompt.txt",
+  "summary_schema": "post_admission",
   "context_fields": [
     "student_id",
     "full_name",

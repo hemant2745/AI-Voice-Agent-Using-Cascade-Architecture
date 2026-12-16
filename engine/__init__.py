@@ -38,6 +38,8 @@ from engine.post_admission_adapter import (
     build_post_admission_security_policy,
 )
 from engine.post_call_summary import (
+    VALID_SUMMARY_SCHEMAS,
+    GenericSummary,
     PostAdmissionSummary,
     PostCallSummary,
     PreCounsellingSummary,
@@ -49,6 +51,7 @@ from engine.post_call_summary import (
     export_post_call_summary_json,
     generate_post_call_summary,
     parse_llm_summary_json,
+    resolve_summary_schema,
 )
 from engine.generic_role_adapter import (
     GenericRoleAdapter,
@@ -68,6 +71,7 @@ __all__ = [
     "DiscoveredAgentProfile",
     "GeneratedTurn",
     "GenericRoleAdapter",
+    "GenericSummary",
     "LoadedAgentProfile",
     "LoadedContextFile",
     "LoadedPrompt",
@@ -82,6 +86,7 @@ __all__ = [
     "TurnRoleAdapter",
     "VALID_CLOSE_ON_VALUES",
     "VALID_ROLE_ADAPTERS",
+    "VALID_SUMMARY_SCHEMAS",
     "WorkflowRoleAdapter",
     "apply_agent_profile_to_settings",
     "apply_context_to_settings",
@@ -106,6 +111,7 @@ __all__ = [
     "parse_llm_summary_json",
     "resolve_prompt_path",
     "resolve_summary_prompt_path",
+    "resolve_summary_schema",
     "validate_agent_profile",
     "validate_student_and_context_compatibility",
 ]

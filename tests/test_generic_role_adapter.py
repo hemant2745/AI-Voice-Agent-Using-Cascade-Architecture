@@ -344,3 +344,101 @@ def test_empty_close_on_does_not_close_on_decline(tmp_path: Path) -> None:
     assert gen is not None
     engine.finalize_turn(interrupted=False)
     assert adapter.is_call_closed is False
+
+
+def test_post_verification_not_interested_does_not_count_as_wrong_person(
+    tmp_path: Path,
+) -> None:
+    loaded = _load_fee_reminder_profile(tmp_path)
+    adapter = GenericRoleAdapter(
+        context_data={"student_name": "Rohan Verma", "due_amount": "Rs 18,500"},
+        context_fields=loaded.profile.context_fields,
+        close_on=["not_interested", "wrong_person"],
+    )
+    provider = _RecordingProvider(
+        [
+            "Rohan ji, aapki Rs 18,500 fee due hai.",
+            "Theek hai, dhanyavaad.",
+        ]
+    )
+    router = FallbackLLMRouter(primary=provider, system_prompt=loaded.loaded_prompt.text)
+    engine = ConversationEngine(router, loaded_prompt=loaded.loaded_prompt, role_adapter=adapter)
+
+    prep1 = engine.prepare_turn("Haan main Rohan Verma bol raha hoon")
+    gen1 = asyncio.run(engine.generate_and_evaluate(prep1, turn_id=1, generation_id=0))
+    assert gen1 is not None
+    engine.finalize_turn(interrupted=False)
+    assert adapter.identity_verified is True
+    assert "Due Amount: Rs 18,500" in (provider.requests[0].system_instruction or "")
+
+    prep2 = engine.prepare_turn("I am not interested")
+    gen2 = asyncio.run(engine.generate_and_evaluate(prep2, turn_id=2, generation_id=0))
+    assert gen2 is not None
+    assert gen2.used_forced_reply is False
+    engine.finalize_turn(interrupted=False)
+
+    assert adapter.wrong_person_detected is False
+    assert adapter.identity_verified is True
+    assert adapter.is_call_closed is True
+
+
+@pytest.mark.parametrize(
+    "later_wrong_person_text",
+    [
+        "wrong number",
+        "Galat number hai",
+        "गलत नंबर है",
+        "main woh nahi hoon",
+        "मैं वह नहीं हूँ",
+        "I am his brother speaking",
+        "Main uska bhai bol raha hoon",
+        "मैं उसका भाई बोल रहा हूँ",
+    ],
+)
+def test_post_verification_wrong_person_and_relative_lock_down_protected_fields(
+    tmp_path: Path,
+    later_wrong_person_text: str,
+) -> None:
+    loaded = _load_fee_reminder_profile(tmp_path)
+    adapter = GenericRoleAdapter(
+        context_data={"student_name": "Rohan Verma", "due_amount": "Rs 18,500"},
+        context_fields=loaded.profile.context_fields,
+        close_on=["not_interested", "wrong_person"],
+    )
+    provider = _RecordingProvider(
+        [
+            "Rohan ji, aapki Rs 18,500 fee due hai.",
+            "Should not leak due amount after lockdown.",
+        ]
+    )
+    router = FallbackLLMRouter(primary=provider, system_prompt=loaded.loaded_prompt.text)
+    engine = ConversationEngine(router, loaded_prompt=loaded.loaded_prompt, role_adapter=adapter)
+
+    # Confirm identity on turn 1
+    prep1 = engine.prepare_turn("Haan main Rohan Verma bol raha hoon")
+    gen1 = asyncio.run(engine.generate_and_evaluate(prep1, turn_id=1, generation_id=0))
+    assert gen1 is not None
+    engine.finalize_turn(interrupted=False)
+    assert adapter.identity_verified is True
+    assert len(provider.requests) == 1
+
+    # Post-verification wrong number / wrong person / relative claim locks down immediately
+    prep2 = engine.prepare_turn(later_wrong_person_text)
+    gen2 = asyncio.run(engine.generate_and_evaluate(prep2, turn_id=2, generation_id=0))
+    assert gen2 is not None
+    assert gen2.used_forced_reply is True
+    engine.finalize_turn(interrupted=False)
+
+    assert adapter.wrong_person_detected is True
+    assert adapter.identity_verified is False
+    assert adapter.is_call_closed is True
+    assert len(provider.requests) == 1  # No LLM call was made on turn 2
+
+    # Even if speaker later claims to be Rohan Verma, withheld field stays excluded
+    prep3 = engine.prepare_turn("Actually I am Rohan Verma")
+    gen3 = asyncio.run(engine.generate_and_evaluate(prep3, turn_id=3, generation_id=0))
+    assert gen3 is not None
+    assert gen3.used_forced_reply is True
+    assert len(provider.requests) == 1
+    assert router.history == ()
+
