@@ -1,12 +1,19 @@
 """Generic prompt-driven voice agent engine utilities."""
 
 from engine.agent_config import (
+    DEFAULT_AGENT_ID,
+    DEFAULT_AGENTS_DIR,
     AgentProfile,
+    AgentRegistry,
+    DiscoveredAgentProfile,
     LoadedAgentProfile,
     apply_agent_profile_to_settings,
+    apply_default_env_overrides,
     build_default_sara_profile,
+    discover_agent_profiles,
     load_agent_profile,
     load_agent_profile_from_file,
+    parse_agent_profile_payload,
     validate_agent_profile,
 )
 from engine.conversation_engine import (
@@ -39,7 +46,11 @@ from engine.prompt_loader import LoadedPrompt, load_agent_prompt, resolve_prompt
 
 __all__ = [
     "AgentProfile",
+    "AgentRegistry",
     "ConversationEngine",
+    "DEFAULT_AGENTS_DIR",
+    "DEFAULT_AGENT_ID",
+    "DiscoveredAgentProfile",
     "GeneratedTurn",
     "LoadedAgentProfile",
     "LoadedPrompt",
@@ -54,17 +65,20 @@ __all__ = [
     "TurnRoleAdapter",
     "WorkflowRoleAdapter",
     "apply_agent_profile_to_settings",
+    "apply_default_env_overrides",
     "build_default_sara_profile",
     "build_empty_call_summary",
     "build_fallback_summary",
     "build_post_admission_runtime_context",
     "build_post_admission_security_policy",
     "build_wrong_person_summary",
+    "discover_agent_profiles",
     "export_post_call_summary_json",
     "generate_post_call_summary",
     "load_agent_profile",
     "load_agent_profile_from_file",
     "load_agent_prompt",
+    "parse_agent_profile_payload",
     "parse_llm_summary_json",
     "resolve_prompt_path",
     "validate_agent_profile",

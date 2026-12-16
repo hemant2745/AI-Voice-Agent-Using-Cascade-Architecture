@@ -28,7 +28,7 @@ from audio.microphone import (
 from audio.speaker import SpeakerPlaybackError, SpeakerPlayer
 from audio.vad import BargeInDetector, VoiceActivityDetector
 from config.logger import setup_logging
-from config.settings import ConfigurationError, Settings, load_settings
+from config.settings import BASE_DIR, ConfigurationError, Settings, load_settings
 from conversation.barge_in import SentenceAwareBargeInController
 from conversation.filters import (
     is_meaningless_filler,
@@ -40,6 +40,8 @@ from conversation.state import ConversationState, ConversationStateManager
 from engine.conversation_engine import compose_system_instruction
 from engine.post_call_summary import resolve_agent_mode_key
 from engine import (
+    DEFAULT_AGENT_ID,
+    DEFAULT_AGENTS_DIR,
     ConversationEngine,
     LoadedAgentProfile,
     LoadedPrompt,
@@ -47,14 +49,14 @@ from engine import (
     PreCounsellingAdapter,
     SummaryMessage,
     TurnRoleAdapter,
+    apply_default_env_overrides,
+    discover_agent_profiles,
     export_post_call_summary_json,
     generate_post_call_summary,
     load_agent_profile,
     load_agent_profile_from_file,
     load_agent_prompt,
 )
-from engine.post_call_summary import resolve_agent_mode_key
-from engine.conversation_engine import compose_system_instruction
 from llm import (
     FallbackLLMRouter,
     GeminiProvider,
@@ -4110,8 +4112,26 @@ async def run_realtime_stt(
         )
 
 
+def _discover_agent_choices(
+    *,
+    agents_dir: Path | str = DEFAULT_AGENTS_DIR,
+    base_dir: Path = BASE_DIR,
+) -> tuple[str, ...]:
+    """Return discovered agent IDs and aliases for CLI help, failing safe on broken configs."""
+    try:
+        return discover_agent_profiles(agents_dir=agents_dir, base_dir=base_dir).choices
+    except ConfigurationError:
+        return ()
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse supported CLI arguments."""
+    discovered_choices = _discover_agent_choices()
+    choices_desc = (
+        ", ".join(f"'{choice}'" for choice in discovered_choices)
+        if discovered_choices
+        else f"'{DEFAULT_AGENT_ID}'"
+    )
     parser = argparse.ArgumentParser(
         description=(
             "College Vidya Voice AI Agent (Sara) - Post-Admission & Pre-Counselling "
@@ -4140,9 +4160,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help=(
-            "Optional configured agent ID to run: 'sara_post_admission' "
-            "(default, alias: 'sara'), 'sara_pre_counselling', or "
-            "'creator_club' (alias: 'sara_creator_club')."
+            f"Optional configured agent ID or alias (default: '{DEFAULT_AGENT_ID}'). "
+            f"Available: {choices_desc}."
         ),
     )
     parser.add_argument(
@@ -4378,32 +4397,28 @@ def _resolve_cli_agent_profile(
     args: argparse.Namespace,
     *,
     base_settings: Settings,
+    agents_dir: Path | str = DEFAULT_AGENTS_DIR,
+    base_dir: Path = BASE_DIR,
 ) -> LoadedAgentProfile:
     """Resolve the selected CLI agent profile (`--agent` or `--agent-profile`)."""
     if args.agent_profile is not None:
         return load_agent_profile_from_file(
             args.agent_profile,
             base_settings=base_settings,
+            base_dir=base_dir,
         )
 
-    selected_agent = (args.agent or "sara_post_admission").strip().lower()
-    if not selected_agent or selected_agent in ("sara", "sara_post_admission"):
-        return load_agent_profile(None, base_settings=base_settings)
-    if selected_agent == "sara_pre_counselling":
-        return load_agent_profile_from_file(
-            "agents/pre_counselling_profile.json",
-            base_settings=base_settings,
-        )
-    if selected_agent in ("creator_club", "sara_creator_club"):
-        return load_agent_profile_from_file(
-            "agents/creator_club_profile.json",
-            base_settings=base_settings,
-        )
-
-    raise ConfigurationError(
-        f"Unknown agent '{args.agent}'. Use '--agent sara_post_admission' (alias: 'sara'), "
-        "'--agent sara_pre_counselling', '--agent creator_club' (alias: 'sara_creator_club'), "
-        "or provide '--agent-profile <path>'."
+    registry = discover_agent_profiles(agents_dir=agents_dir, base_dir=base_dir)
+    discovered = registry.resolve(args.agent)
+    effective_profile = apply_default_env_overrides(
+        discovered.profile,
+        base_settings,
+        base_dir=base_dir,
+    )
+    return load_agent_profile(
+        effective_profile,
+        base_settings=base_settings,
+        base_dir=base_dir,
     )
 
 

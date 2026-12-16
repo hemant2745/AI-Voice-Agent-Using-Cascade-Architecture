@@ -1,5 +1,6 @@
 {
   "agent_id": "sara_pre_counselling",
+  "aliases": [],
   "agent_name": "Sara",
   "prompt_path": "prompts/pre_counselling_system_prompt.txt",
   "stt_language": "auto",

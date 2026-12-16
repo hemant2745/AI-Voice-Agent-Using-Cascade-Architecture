@@ -1,5 +1,6 @@
 {
   "agent_id": "sara_creator_club",
+  "aliases": ["creator_club"],
   "agent_name": "Sara",
   "prompt_path": "prompts/creator_club_system_prompt.txt",
   "stt_language": "auto",

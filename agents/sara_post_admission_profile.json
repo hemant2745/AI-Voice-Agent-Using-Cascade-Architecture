@@ -1,0 +1,11 @@
+{
+  "agent_id": "sara_post_admission",
+  "aliases": ["sara"],
+  "agent_name": "Sara",
+  "prompt_path": "prompts/sara_system_prompt.txt",
+  "runtime_metadata": {
+    "role": "post_admission",
+    "mode_label": "Post-Admission",
+    "enable_post_call_summary_llm": true
+  }
+}
