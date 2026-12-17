@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import sys
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from config.settings import DEFAULT_LOG_DIR, VALID_LOG_LEVELS
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 APP_LOGGER_NAME = "college_vidya_agent"
+DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 5
 
 
 class _CredentialRedactionFilter(logging.Filter):
@@ -40,8 +43,10 @@ def setup_logging(
     log_filename: str = "agent.log",
     secrets_to_redact: tuple[str, ...] = (),
     console_level: str | None = None,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
 ) -> logging.Logger:
-    """Configure console and file logging using Python's built-in logging module.
+    """Configure console and rotating file logging using Python's built-in logging module.
 
     Args:
         log_level: Desired logging level name (DEBUG, INFO, WARNING, ERROR, CRITICAL).
@@ -49,6 +54,8 @@ def setup_logging(
         log_filename: Name of the log file created inside `log_dir`.
         secrets_to_redact: Optional tuple of sensitive strings to mask if emitted.
         console_level: Optional separate level for console output. Defaults to `log_level`.
+        max_bytes: Maximum size per log file before rotation (default: 10 MB).
+        backup_count: Number of rotated backup files to retain (default: 5).
 
     Returns:
         Configured application logger.
@@ -75,7 +82,12 @@ def setup_logging(
     console_handler.setFormatter(formatter)
     console_handler.addFilter(redaction_filter)
 
-    file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_file_path,
+        maxBytes=max(1, int(max_bytes)),
+        backupCount=max(0, int(backup_count)),
+        encoding="utf-8",
+    )
     file_handler.setFormatter(formatter)
     file_handler.addFilter(redaction_filter)
 

@@ -356,7 +356,7 @@ class BargeInDetector:
                 )
                 return True, preserved
 
-            logger.info(
+            logger.debug(
                 "Playback monitor: playback_active=%s, state=%s, mic_rms=%.1f, peak=%d, "
                 "noise_est=%.1f, playback_rms=%.1f, threshold=%.1f, consecutive=%d/%d, "
                 "class=%s, decision=reject, reason=awaiting consecutive confirmation",
@@ -380,7 +380,7 @@ class BargeInDetector:
             had_candidate=had_candidate, playback_rms=playback_rms
         )
         if had_candidate or self._eval_count == 1 or self._eval_count % 10 == 0:
-            logger.info(
+            logger.debug(
                 "Playback monitor: playback_active=%s, state=%s, mic_rms=%.1f, peak=%d, "
                 "noise_est=%.1f, playback_rms=%.1f, threshold=%.1f, consecutive=%d/%d, "
                 "class=%s, decision=reject, reason=%s",

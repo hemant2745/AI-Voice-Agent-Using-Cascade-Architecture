@@ -28,6 +28,7 @@ from sarvamai.core.api_error import ApiError
 
 from audio.audio_utils import pcm_to_base64, validate_pcm_chunk
 from config.settings import Settings
+from storage.models import sanitize_transcript_for_log
 
 logger = logging.getLogger("college_vidya_agent.sarvam_stt")
 
@@ -403,7 +404,7 @@ class SarvamSTT:
                         parsed.kind,
                         parsed.utterance_idx,
                         parsed.language,
-                        parsed.text,
+                        sanitize_transcript_for_log(parsed.text),
                     )
                 else:
                     logger.info(

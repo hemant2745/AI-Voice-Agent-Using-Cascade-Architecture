@@ -11,6 +11,7 @@ from storage.models import (
     TranscriptMessageRecord,
     sanitize_error_message,
     sanitize_text_for_storage,
+    sanitize_transcript_for_log,
     sanitize_workflow_progress,
     utc_now_iso,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "format_calls_table",
     "sanitize_error_message",
     "sanitize_text_for_storage",
+    "sanitize_transcript_for_log",
     "sanitize_workflow_progress",
     "utc_now_iso",
 ]

@@ -343,7 +343,7 @@ def test_stale_response_prevention_and_barge_in_pipeline(
             gemini_turns.append((turn_id, user_text))
             if turn_id == 1:
                 return f"Sentence one for {user_text}. Sentence two should be skipped."
-            return f"Response to {user_text}"
+            return "Response to Wait, Sara. New question."
 
         async def close(self) -> None:
             return None
@@ -475,7 +475,13 @@ def test_stale_response_prevention_and_barge_in_pipeline(
             assert mic_inst._q is not None
             await mic_inst._q.put(_pcm_chunk(2500))
             await mic_inst._q.put(_pcm_chunk(2600))
-            on_event(TranscriptEvent(kind="final", text="Wait, Sara. New question.", utterance_idx=1))
+            on_event(
+                TranscriptEvent(
+                    kind="final",
+                    text="Wait, Sara, I have a brand new question.",
+                    utterance_idx=1,
+                )
+            )
             await asyncio.wait_for(turn2_playback_started.wait(), timeout=2.0)
             raise asyncio.CancelledError
 
@@ -499,7 +505,10 @@ def test_stale_response_prevention_and_barge_in_pipeline(
         app_main.run_realtime_stt(_make_settings(tmp_path), logging.getLogger("test"))
     )
     assert rc == 0
-    assert gemini_turns == [(1, "First question"), (2, "Wait, Sara. New question.")]
+    assert gemini_turns == [
+        (1, "First question"),
+        (2, "Wait, Sara, I have a brand new question."),
+    ]
     assert (1, "Sentence one for First question.") in synthesized_texts
     assert (2, "Response to Wait, Sara.") in synthesized_texts
     assert (2, "New question.") in synthesized_texts
@@ -778,7 +787,7 @@ def test_barge_in_logs_clear_reason_and_interrupts_playback(
         min_consecutive_chunks=2,
         preroll_chunks=3,
     )
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         # Single loud impulse followed by echo does NOT trigger.
         t1, _ = detector.process_chunk_during_playback(_pcm_chunk(2000), playback_rms=400.0)
         assert t1 is False
@@ -1140,7 +1149,7 @@ def test_barge_in_noise_estimate_playback_diagnostics_and_no_duplicate_interrupt
                 forwarded.append(item)
         return forwarded
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG):
         forwarded = asyncio.run(exercise())
 
     assert speaker.stop_calls == 1

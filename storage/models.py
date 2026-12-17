@@ -45,8 +45,15 @@ _CREDENTIAL_PATTERNS = (
 )
 
 _CARD_NUMBER_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+_AADHAAR_RE = re.compile(
+    r"(?<![0-9a-fA-F-])\d{4}(?:[\s-]\d{4}){2}(?![0-9a-fA-F-])|(?<![0-9a-fA-F-])\d{12}(?![0-9a-fA-F-])"
+)
+_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+_SPOKEN_OTP_RE = re.compile(
+    r"(?i)\b(?:otp|pin|passcode|password|cvv)\s+(?:is|hai|h|number|no\.?)?\s*[:=-]?\s*[A-Za-z0-9]{4,12}\b"
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]*)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[\s-]*|0[\s-]*)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
 
 _DISALLOWED_PROGRESS_KEYS = frozenset(
     {
@@ -112,13 +119,43 @@ def sanitize_text_for_storage(
     secrets: tuple[str, ...] = (),
     max_length: int = 2000,
 ) -> str:
-    """Redact credentials, OTPs, passwords, card numbers, emails, and phone numbers."""
+    """Redact credentials, OTPs, passwords, card numbers, Aadhaar, PAN, emails, and phones."""
     if text is None:
         return ""
     cleaned = sanitize_error_message(text, secrets=secrets, max_length=max_length) or ""
     cleaned = _CARD_NUMBER_RE.sub("[REDACTED_CARD]", cleaned)
+    cleaned = _AADHAAR_RE.sub("[REDACTED_AADHAAR]", cleaned)
+    cleaned = _PAN_RE.sub("[REDACTED_PAN]", cleaned)
+    cleaned = _SPOKEN_OTP_RE.sub("[REDACTED_OTP]", cleaned)
     cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
     return _PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
+
+
+def sanitize_transcript_for_log(
+    text: str | None,
+    *,
+    secrets: tuple[str, ...] = (),
+    sensitive_values: tuple[str, ...] = (),
+    max_length: int = 2000,
+) -> str:
+    """Mask PII, known caller/student identifiers, and secrets before writing transcript logs."""
+    cleaned = sanitize_text_for_storage(text, secrets=secrets, max_length=max_length)
+    if not cleaned or not sensitive_values:
+        return cleaned
+    # Replace longest values first so full names mask before first-name fragments.
+    ordered = sorted(
+        {v.strip() for v in sensitive_values if isinstance(v, str) and len(v.strip()) > 2},
+        key=len,
+        reverse=True,
+    )
+    for val in ordered:
+        pattern = (
+            rf"(?<!\w){re.escape(val)}(?!\w)"
+            if val[0].isalnum() and val[-1].isalnum()
+            else re.escape(val)
+        )
+        cleaned = re.sub(pattern, "[REDACTED_PII]", cleaned, flags=re.IGNORECASE)
+    return cleaned
 
 
 def sanitize_workflow_progress(
