@@ -729,11 +729,19 @@ _ONE_TO_ONE_RATIO_RE = re.compile(r"(?<![0-9:])(?:1\s*:\s*1|1-on-1)(?![0-9:])", 
 _BTECH_DOT_RE = re.compile(r"\b([BM])\.\s*Tech\b", flags=re.IGNORECASE)
 _GLUED_DASH_RE = re.compile(r"(?<=[A-Za-z\u0900-\u0d7f])[—–]+(?=[A-Za-z\u0900-\u0d7f])")
 _SARA_NAME_RE = re.compile(r"\bSara\b")
+_TTS_SPOKEN_URL_RE = re.compile(
+    r"(?:https?://[^\s<>()\"']+|www\.[^\s<>()\"']+|\b(?:t\.me|bit\.ly|wa\.me|tinyurl\.com)/[^\s<>()\"']+)",
+    re.IGNORECASE,
+)
 
 
 def _normalize_pronunciation_tokens(text: str) -> str:
     """Normalize punctuation and degree tokens for accurate Hindi and English TTS."""
     normalized = unicodedata.normalize("NFC", text.strip())
+    if _TTS_SPOKEN_URL_RE.search(normalized):
+        normalized = _TTS_SPOKEN_URL_RE.sub(" ", normalized)
+        normalized = re.sub(r"[ \t]{2,}", " ", normalized)
+        normalized = re.sub(r"\s+([,.;:!?।])", r"\1", normalized).strip()
     normalized = _ONE_TO_ONE_RATIO_RE.sub("one-to-one", normalized)
     normalized = _GLUED_DASH_RE.sub(", ", normalized)
     normalized = _BTECH_DOT_RE.sub(lambda m: f"{m.group(1).upper()} Tech", normalized)

@@ -1,0 +1,46 @@
+{
+  "agent_id": "btech_qualification",
+  "aliases": [
+    "btech",
+    "sara_btech_qualification"
+  ],
+  "agent_name": "Sara",
+  "mode_label": "B.Tech Qualification",
+  "prompt_path": "prompts/btech_qualification_system_prompt.txt",
+  "summary_prompt": "prompts/btech_qualification_summary_prompt.txt",
+  "summary_schema": "generic",
+  "opening_greeting": "Hi, क्या मेरी बात {student_name} जी से हो रही है?",
+  "fallback_opening_greeting": "Hi, मैं सारा बात कर रही हूँ College Vidya से। क्या मैं आपका नाम जान सकती हूँ?",
+  "context_fields": [
+    "student_name",
+    "phone_number",
+    "eligibility_rule",
+    "telegram_invite_link",
+    "assigned_counselor_name",
+    "last_completed_stage",
+    "call_attempt_count",
+    "preferred_callback_time"
+  ],
+  "close_on": [
+    "wrong_person"
+  ],
+  "accepts_student_file": false,
+  "role_adapter": "generic",
+  "proactive_opening": true,
+  "stt_language": "auto",
+  "tts_speaker": "simran_enhi_customer",
+  "tts_language_mode": "auto",
+  "tts_pace": 1.08,
+  "max_output_tokens": 260,
+  "runtime_metadata": {
+    "role": "btech_qualification",
+    "purpose": "diploma_to_btech_lead_qualification",
+    "eligibility_rule": "working_diploma_holders",
+    "max_history_turns": 8,
+    "stage_1b_fast_reply": "मैं सारा बात कर रही हूँ College Vidya से। आप Diploma Holders of India Telegram group के member हैं? क्या दो मिनट बात हो सकती है?",
+    "stage_2_fast_reply": "हमारी Diploma Holders of India community में एक हज़ार से ज़्यादा students जुड़े हैं, जहाँ job updates और guidance मिलती है। हमारे senior mentors आपको free one-to-one mentorship session देते हैं, जो सही guidance से आपकी career direction और life में बड़ा बदलाव ला सकता है, क्योंकि वे overall industry scenario और job options available समझाते हैं ताकि आपको better job opportunities मिलें। तो क्या आप इस free one-to-one mentorship session के लिए interested हैं?",
+    "max_call_attempts": 3,
+    "retry_window_days": 7,
+    "enable_post_call_summary_llm": true
+  }
+}

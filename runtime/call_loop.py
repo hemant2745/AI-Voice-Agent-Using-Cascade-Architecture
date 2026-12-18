@@ -4214,7 +4214,15 @@ async def run_realtime_stt(
         )
 
     barge_in_controller = SentenceAwareBargeInController(
-        on_interrupt=_on_barge_in_interrupt
+        on_interrupt=_on_barge_in_interrupt,
+        min_meaningful_words=getattr(settings, "barge_in_min_meaningful_words", 7),
+        allow_short_stop_phrases=getattr(
+            settings, "barge_in_allow_short_stop_phrases", True
+        ),
+        allow_short_questions=getattr(
+            settings, "barge_in_allow_short_questions", True
+        ),
+        stop_phrases=getattr(settings, "barge_in_stop_phrases", None),
     )
     sensitive_log_values: list[str] = []
     if student is not None:
@@ -4273,6 +4281,11 @@ async def run_realtime_stt(
             extra_worker_kwargs["call_tts_totals"] = call_tts_totals
         if has_varkw or "call_extra_usage" in worker_params:
             extra_worker_kwargs["call_extra_usage"] = call_extra_usage
+        if has_varkw or "silence_timeout_seconds" in worker_params:
+            effective_silence = getattr(settings, "agent_silence_timeout_seconds", None)
+            if effective_silence is None:
+                effective_silence = getattr(settings, "silence_timeout_seconds", 12.0)
+            extra_worker_kwargs["silence_timeout_seconds"] = float(effective_silence)
     except (TypeError, ValueError):
         pass
     worker_task = asyncio.create_task(

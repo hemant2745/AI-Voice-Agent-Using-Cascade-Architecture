@@ -25,6 +25,20 @@ _DEFAULT_NEVER_DISCLOSE_FALLBACK = (
     "I cannot share personal contact details directly on this call. "
     "Our team can help connect you through the appropriate channel."
 )
+_SPOKEN_URL_RE = re.compile(
+    r"(?:https?://[^\s<>()\"']+|www\.[^\s<>()\"']+|\b(?:t\.me|bit\.ly|wa\.me|tinyurl\.com)/[^\s<>()\"']+)",
+    re.IGNORECASE,
+)
+
+
+def strip_spoken_urls(text: str) -> tuple[str, bool]:
+    """Remove raw URLs from spoken voice text so links are never read aloud by TTS."""
+    if not text or not _SPOKEN_URL_RE.search(text):
+        return text, False
+    stripped = _SPOKEN_URL_RE.sub(" ", text)
+    stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+    stripped = re.sub(r"\s+([,.;:!?।])", r"\1", stripped)
+    return stripped.strip(), True
 
 
 class OutputGateAction(str, Enum):
@@ -154,6 +168,20 @@ class OutputSecurityGate:
         if redacted != cleaned:
             cleaned = redacted
             was_sanitized = True
+
+        url_stripped, had_spoken_url = strip_spoken_urls(cleaned)
+        if had_spoken_url:
+            logger.warning("OUTPUT SECURITY GATE: Stripped spoken URL before TTS.")
+            cleaned = url_stripped
+            was_sanitized = True
+            if not cleaned or not any(ch.isalnum() for ch in cleaned):
+                return OutputGateResult(
+                    text=self._safe_fallback("spoken_url"),
+                    action=OutputGateAction.BLOCKED,
+                    blocked=True,
+                    reset_history_required=False,
+                    reason="spoken_url_blocked",
+                )
 
         # 1. Universal never-disclose check (applies before AND after verification).
         if self._normalized_never_disclose:

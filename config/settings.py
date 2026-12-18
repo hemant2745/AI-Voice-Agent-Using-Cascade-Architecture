@@ -132,6 +132,10 @@ DEFAULT_BARGE_IN_ENABLED = True
 DEFAULT_BARGE_IN_RMS_THRESHOLD = 800.0
 DEFAULT_BARGE_IN_ECHO_RATIO = 1.5
 DEFAULT_BARGE_IN_MIN_CONSECUTIVE_CHUNKS = 3
+DEFAULT_BARGE_IN_MIN_MEANINGFUL_WORDS = 7
+DEFAULT_BARGE_IN_ALLOW_SHORT_STOP_PHRASES = True
+DEFAULT_BARGE_IN_ALLOW_SHORT_QUESTIONS = True
+DEFAULT_SILENCE_TIMEOUT_SECONDS = 12.0
 
 STT_PROVIDER = "Sarvam AI"
 LLM_PROVIDER = "Google Gemini"
@@ -169,6 +173,7 @@ class Settings:
     agent_role_adapter: str | None = None
     agent_proactive_opening: bool = False
     agent_max_output_tokens: int | None = None
+    agent_silence_timeout_seconds: float | None = None
     log_level: str = DEFAULT_LOG_LEVEL
     sarvam_stt_model: str = DEFAULT_SARVAM_STT_MODEL
     sarvam_stt_language: str = DEFAULT_SARVAM_STT_LANGUAGE
@@ -199,6 +204,11 @@ class Settings:
     barge_in_rms_threshold: float = DEFAULT_BARGE_IN_RMS_THRESHOLD
     barge_in_echo_ratio: float = DEFAULT_BARGE_IN_ECHO_RATIO
     barge_in_min_consecutive_chunks: int = DEFAULT_BARGE_IN_MIN_CONSECUTIVE_CHUNKS
+    barge_in_min_meaningful_words: int = DEFAULT_BARGE_IN_MIN_MEANINGFUL_WORDS
+    barge_in_allow_short_stop_phrases: bool = DEFAULT_BARGE_IN_ALLOW_SHORT_STOP_PHRASES
+    barge_in_allow_short_questions: bool = DEFAULT_BARGE_IN_ALLOW_SHORT_QUESTIONS
+    barge_in_stop_phrases: tuple[str, ...] = ()
+    silence_timeout_seconds: float = DEFAULT_SILENCE_TIMEOUT_SECONDS
     stt_provider: str = STT_PROVIDER
     llm_provider: str = LLM_PROVIDER
     tts_provider: str = TTS_PROVIDER
@@ -455,6 +465,35 @@ def load_settings(
             f"Invalid BARGE_IN_MIN_CONSECUTIVE_CHUNKS '{barge_in_min_consecutive_chunks}'. Must be >= 1."
         )
 
+    barge_in_min_meaningful_words = _parse_int_env(
+        "BARGE_IN_MIN_MEANINGFUL_WORDS", DEFAULT_BARGE_IN_MIN_MEANINGFUL_WORDS
+    )
+    if barge_in_min_meaningful_words < 1:
+        raise ConfigurationError(
+            f"Invalid BARGE_IN_MIN_MEANINGFUL_WORDS '{barge_in_min_meaningful_words}'. Must be >= 1."
+        )
+
+    barge_in_allow_short_stop_phrases = _parse_bool_env(
+        "BARGE_IN_ALLOW_SHORT_STOP_PHRASES", DEFAULT_BARGE_IN_ALLOW_SHORT_STOP_PHRASES
+    )
+    barge_in_allow_short_questions = _parse_bool_env(
+        "BARGE_IN_ALLOW_SHORT_QUESTIONS", DEFAULT_BARGE_IN_ALLOW_SHORT_QUESTIONS
+    )
+    raw_stop_phrases = _read_env_str("BARGE_IN_STOP_PHRASES")
+    barge_in_stop_phrases = tuple(
+        part.strip().lower()
+        for part in raw_stop_phrases.split(",")
+        if part.strip()
+    )
+
+    silence_timeout_seconds = _parse_float_env(
+        "SILENCE_TIMEOUT_SECONDS", DEFAULT_SILENCE_TIMEOUT_SECONDS
+    )
+    if silence_timeout_seconds < 0:
+        raise ConfigurationError(
+            f"Invalid SILENCE_TIMEOUT_SECONDS '{silence_timeout_seconds}'. Must be >= 0."
+        )
+
     gemini_timeout_seconds = _parse_float_env(
         "GEMINI_TIMEOUT_SECONDS", DEFAULT_GEMINI_TIMEOUT_SECONDS
     )
@@ -655,6 +694,11 @@ def load_settings(
         barge_in_rms_threshold=barge_in_rms_threshold,
         barge_in_echo_ratio=barge_in_echo_ratio,
         barge_in_min_consecutive_chunks=barge_in_min_consecutive_chunks,
+        barge_in_min_meaningful_words=barge_in_min_meaningful_words,
+        barge_in_allow_short_stop_phrases=barge_in_allow_short_stop_phrases,
+        barge_in_allow_short_questions=barge_in_allow_short_questions,
+        barge_in_stop_phrases=barge_in_stop_phrases,
+        silence_timeout_seconds=silence_timeout_seconds,
         primary_llm_provider=primary_llm_provider,
         primary_llm_model=primary_llm_model,
         primary_llm_timeout_seconds=primary_llm_timeout_seconds,

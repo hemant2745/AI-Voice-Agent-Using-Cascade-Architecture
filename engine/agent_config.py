@@ -54,6 +54,8 @@ ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
         "tts_model",
         "tts_speaker",
         "tts_language_mode",
+        "tts_pace",
+        "silence_timeout_seconds",
         "max_output_tokens",
         "runtime_metadata",
     }
@@ -104,6 +106,8 @@ class AgentProfile:
     tts_model: str | None = None
     tts_speaker: str | None = None
     tts_language_mode: str | None = None
+    tts_pace: float | None = None
+    silence_timeout_seconds: float | None = None
     max_output_tokens: int | None = None
     runtime_metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -480,6 +484,16 @@ def validate_agent_profile(
             f"Invalid tts_language_mode '{profile.tts_language_mode}' for agent '{profile.agent_id}'. "
             f"Must be one of: {allowed}."
         )
+    if profile.tts_pace is not None and not (0.5 <= profile.tts_pace <= 2.0):
+        raise ConfigurationError(
+            f"Invalid tts_pace '{profile.tts_pace}' for agent '{profile.agent_id}'. "
+            "Must be between 0.5 and 2.0."
+        )
+    if profile.silence_timeout_seconds is not None and profile.silence_timeout_seconds < 0:
+        raise ConfigurationError(
+            f"Invalid silence_timeout_seconds '{profile.silence_timeout_seconds}' for agent '{profile.agent_id}'. "
+            "Must be >= 0."
+        )
 
     effective_tts_model = profile.tts_model or (
         base_settings.sarvam_tts_model if base_settings is not None else "bulbul:v4-flash"
@@ -633,6 +647,11 @@ def apply_agent_profile_to_settings(
         updates["sarvam_tts_speaker"] = profile.tts_speaker.strip().lower()
     if profile.tts_language_mode is not None:
         updates["sarvam_tts_language_mode"] = profile.tts_language_mode.strip()
+    if profile.tts_pace is not None:
+        updates["sarvam_tts_pace"] = float(profile.tts_pace)
+    if profile.silence_timeout_seconds is not None:
+        updates["agent_silence_timeout_seconds"] = float(profile.silence_timeout_seconds)
+        updates["silence_timeout_seconds"] = float(profile.silence_timeout_seconds)
 
     return replace(base_settings, **updates)
 
@@ -707,6 +726,28 @@ def parse_agent_profile_payload(
     else:
         raise ConfigurationError(
             f"Agent profile 'llm_timeout_seconds' in '{source_label}' must be a positive number."
+        )
+
+    raw_tts_pace = payload.get("tts_pace")
+    tts_pace_val: float | None
+    if raw_tts_pace is None:
+        tts_pace_val = None
+    elif isinstance(raw_tts_pace, (int, float)) and not isinstance(raw_tts_pace, bool):
+        tts_pace_val = float(raw_tts_pace)
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'tts_pace' in '{source_label}' must be a number between 0.5 and 2.0."
+        )
+
+    raw_silence_timeout = payload.get("silence_timeout_seconds")
+    silence_timeout_val: float | None
+    if raw_silence_timeout is None:
+        silence_timeout_val = None
+    elif isinstance(raw_silence_timeout, (int, float)) and not isinstance(raw_silence_timeout, bool):
+        silence_timeout_val = float(raw_silence_timeout)
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'silence_timeout_seconds' in '{source_label}' must be a non-negative number."
         )
 
     raw_max_tokens = payload.get("max_output_tokens")
@@ -798,6 +839,8 @@ def parse_agent_profile_payload(
         tts_language_mode=_clean_optional_str(
             payload.get("tts_language_mode"), "tts_language_mode"
         ),
+        tts_pace=tts_pace_val,
+        silence_timeout_seconds=silence_timeout_val,
         max_output_tokens=max_tokens_val,
         runtime_metadata=raw_runtime_meta,
     )

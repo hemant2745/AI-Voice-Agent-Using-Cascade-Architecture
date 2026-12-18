@@ -21,36 +21,72 @@ from services.sarvam_tts import TTSResult
 
 
 def test_transcript_rules_word_count_and_sentence_completion() -> None:
-    """5+ meaningful words or reliable final sentence completion interrupt; short acks do not."""
-    # Short acknowledgements / incomplete fragments -> do NOT interrupt.
+    """Short acks never interrupt; short stop/question phrases and >=7 words interrupt by default."""
+    # Short acknowledgements / fillers -> do NOT interrupt.
     assert evaluate_barge_in_transcript("Haan", is_final=False).should_interrupt is False
     assert evaluate_barge_in_transcript("Haan", is_final=True).should_interrupt is False
+    assert evaluate_barge_in_transcript("ok", is_final=True).should_interrupt is False
     assert evaluate_barge_in_transcript("Ji, okay", is_final=True).should_interrupt is False
-    assert evaluate_barge_in_transcript("Rukiye", is_final=False).should_interrupt is False
-    assert evaluate_barge_in_transcript("Rukiye", is_final=True).should_interrupt is False
+    assert evaluate_barge_in_transcript("Haan ji theek hai", is_final=True).should_interrupt is False
     assert evaluate_barge_in_transcript("hmm umm uhh", is_final=True).should_interrupt is False
 
-    # 5+ meaningful words -> interrupt even on partial.
+    # Short stop phrases and short questions -> interrupt under default config.
+    assert evaluate_barge_in_transcript("wait", is_final=False).should_interrupt is True
+    assert evaluate_barge_in_transcript("ruko", is_final=False).should_interrupt is True
+    assert evaluate_barge_in_transcript("ek minute", is_final=False).should_interrupt is True
+    assert evaluate_barge_in_transcript("Rukiye", is_final=False).should_interrupt is True
+    assert evaluate_barge_in_transcript("Rukiye", is_final=True).should_interrupt is True
+    assert evaluate_barge_in_transcript("Fees kitni hai?", is_final=False).should_interrupt is True
+    assert evaluate_barge_in_transcript("Fees kitni hai?", is_final=True).should_interrupt is True
+
+    # With short stop/question barge-in disabled -> strict >6 meaningful word threshold applies.
+    assert (
+        evaluate_barge_in_transcript(
+            "Rukiye",
+            is_final=True,
+            allow_short_stop_phrases=False,
+            allow_short_questions=False,
+        ).should_interrupt
+        is False
+    )
+    assert (
+        evaluate_barge_in_transcript(
+            "Fees kitni hai?",
+            is_final=True,
+            allow_short_stop_phrases=False,
+            allow_short_questions=False,
+        ).should_interrupt
+        is False
+    )
+    # Exactly 6 meaningful words with short phrases off -> still NOT > 6 words.
+    assert (
+        evaluate_barge_in_transcript(
+            "Actually, mujhe ek baat poochni hai",
+            is_final=True,
+            allow_short_stop_phrases=False,
+            allow_short_questions=False,
+        ).should_interrupt
+        is False
+    )
+
+    # > 6 meaningful words (>= 7) -> interrupt immediately even on partial.
     d1 = evaluate_barge_in_transcript(
-        "Actually, mujhe ek baat poochni hai", is_final=False
+        "Actually, mujhe apne documents ke baare mein poochna hai", is_final=False
     )
     assert d1.should_interrupt is True
-    assert d1.meaningful_word_count >= 5
+    assert d1.meaningful_word_count > 6
 
     d2 = evaluate_barge_in_transcript(
         "I have one question about my documents", is_final=False
     )
     assert d2.should_interrupt is True
-    assert d2.meaningful_word_count >= 5
+    assert d2.meaningful_word_count == 7
 
-    # < 5 words with reliable final sentence-completion evidence -> interrupt on final only.
-    assert (
-        evaluate_barge_in_transcript("Fees kitni hai?", is_final=False).should_interrupt
-        is False
+    d_final = evaluate_barge_in_transcript(
+        "Excuse me Sara when do my online classes start?", is_final=True
     )
-    d_q = evaluate_barge_in_transcript("Fees kitni hai?", is_final=True)
-    assert d_q.should_interrupt is True
-    assert d_q.reason == "final_complete_question"
+    assert d_final.should_interrupt is True
+    assert d_final.meaningful_word_count > 6
 
 
 def test_repeated_partials_do_not_accumulate_word_count() -> None:
@@ -66,10 +102,10 @@ def test_repeated_partials_do_not_accumulate_word_count() -> None:
         assert dec.should_interrupt is False
         assert ctrl.is_interruption_pending is False
 
-    # Revised partial that stays < 5 meaningful words still does not interrupt.
+    # Revised partial that stays <= 6 meaningful words still does not interrupt.
     dec2 = ctrl.on_transcript_event(
         kind="partial",
-        text="Ji, okay",
+        text="Ji, okay mujhe ek baat poochni",
         utterance_idx=3,
         playback_active=True,
     )
@@ -77,8 +113,8 @@ def test_repeated_partials_do_not_accumulate_word_count() -> None:
     assert ctrl.is_interruption_pending is False
 
 
-def test_sentence_boundary_playback_finishes_current_sentence_then_stops() -> None:
-    """Pending interruption lets Sentence 1 finish, stops before Sentence 2, and flushes captured final once."""
+def test_immediate_barge_in_stops_playback_on_more_than_six_words_and_ignores_short_speech() -> None:
+    """1-3 words do not stop playback; > 6 meaningful words stop current playback immediately."""
     class _FakeTTS:
         def __init__(self) -> None:
             self.synthesized: list[str] = []
@@ -111,49 +147,69 @@ def test_sentence_boundary_playback_finishes_current_sentence_then_stops() -> No
         async def play(self, *_a: Any, should_continue: Any = None, **_kw: Any) -> Any:
             self.played_count += 1
             if self.played_count == 1:
-                # Student speaks 5+ meaningful words during Sentence 1.
+                # 1-3 words must NOT stop playback.
                 self._display.handle_event(
                     TranscriptEvent(
                         kind="partial",
-                        text="Actually, mujhe ek baat poochni hai",
+                        text="Haan ji okay",
+                        utterance_idx=8,
+                        language="hi-IN",
+                    )
+                )
+                assert self._ctrl.is_interruption_pending is False
+                assert should_continue() is True
+
+                # Student speaks > 6 meaningful words during Sentence 1 -> immediate stop.
+                self._display.handle_event(
+                    TranscriptEvent(
+                        kind="partial",
+                        text="Actually, mujhe apne admission documents ke baare mein poochna hai",
                         utterance_idx=9,
                         language="hi-IN",
                     )
                 )
                 assert self._ctrl.is_interruption_pending is True
-                # Current sentence must continue to completion (should_continue still True).
-                assert should_continue() is True
+                assert should_continue() is False
                 self._display.handle_event(
                     TranscriptEvent(kind="vad_speech_end", utterance_idx=9)
                 )
                 self._display.handle_event(
                     TranscriptEvent(
                         kind="final",
-                        text="Actually, mujhe ek baat poochni hai.",
+                        text="Actually, mujhe apne admission documents ke baare mein poochna hai.",
                         utterance_idx=9,
                         language="hi-IN",
                     )
                 )
+                return SimpleNamespace(interrupted=True)
             return SimpleNamespace(interrupted=False)
 
     async def _run() -> None:
         sm = ConversationStateManager()
         sm.transition(ConversationState.LISTENING, reason="init")
         playback_active = asyncio.Event()
-        ctrl = SentenceAwareBargeInController()
         forwarded: list[tuple[int, str]] = []
+        speaker_holder: dict[str, _FakeSpeaker] = {}
+
+        def _on_interrupt(_dec: Any) -> None:
+            speaker_holder["s"].stop()
+            playback_active.clear()
+            sm.interrupt(reason="immediate >6 word barge-in")
+
+        ctrl = SentenceAwareBargeInController(on_interrupt=_on_interrupt)
         display = app_main._TerminalPipelineDisplay(  # noqa: SLF001
             "Sara",
-            logging.getLogger("test_sentence_barge_in"),
+            logging.getLogger("test_immediate_barge_in"),
             on_final_transcript=lambda tid, txt: forwarded.append((tid, txt)),
             is_playback_active=playback_active.is_set,
             barge_in_controller=ctrl,
         )
         tts = _FakeTTS()
         speaker = _FakeSpeaker(ctrl, display)
+        speaker_holder["s"] = speaker
 
         ok, was_interrupted = await app_main._speak_tts_text(  # noqa: SLF001
-            "First sentence finishes completely. Second sentence must not play.",
+            "First sentence stops mid-playback. Second sentence must not play.",
             turn_id=1,
             gen_id=sm.generation_id,
             tts=tts,  # type: ignore[arg-type]
@@ -163,25 +219,26 @@ def test_sentence_boundary_playback_finishes_current_sentence_then_stops() -> No
             post_playback_delay_s=0.0,
             agent_name="Sara",
             active_state=sm,
-            logger=logging.getLogger("test_sentence_barge_in"),
+            logger=logging.getLogger("test_immediate_barge_in"),
             barge_in_controller=ctrl,
         )
 
         assert ok is True
         assert was_interrupted is True
         assert speaker.played_count == 1
-        assert speaker.stop_calls == 0
+        assert speaker.stop_calls == 1
         assert len(tts.synthesized) == 1
         assert sm.generation_id == 1
         assert ctrl.is_interruption_pending is False
-        # Captured utterance was forwarded exactly once after sentence boundary.
-        assert forwarded == [(1, "Actually, mujhe ek baat poochni hai.")]
+        assert forwarded == [
+            (1, "Actually, mujhe apne admission documents ke baare mein poochna hai.")
+        ]
 
         # Duplicate final for same utterance_idx must be ignored.
         display.handle_event(
             TranscriptEvent(
                 kind="final",
-                text="Actually, mujhe ek baat poochni hai.",
+                text="Actually, mujhe apne admission documents ke baare mein poochna hai.",
                 utterance_idx=9,
                 language="hi-IN",
             )
@@ -189,6 +246,190 @@ def test_sentence_boundary_playback_finishes_current_sentence_then_stops() -> No
         assert len(forwarded) == 1
 
     asyncio.run(_run())
+
+
+def test_end_to_end_immediate_barge_in_listens_and_answers_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Short 1-3 word utterance does not stop playback; >6 word question stops immediately and gets answered."""
+    from config.settings import Settings
+
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("You are Sara.", encoding="utf-8")
+    settings = Settings(
+        sarvam_api_key="dummy-sarvam",
+        gemini_api_key="dummy-gemini",
+        gemini_model="gemini-3.5-flash-lite",
+        agent_prompt_path=prompt_file,
+        tts_post_playback_delay_seconds=0.0,
+        vad_enabled=False,
+        barge_in_enabled=True,
+        barge_in_min_consecutive_chunks=1,
+        log_dir=tmp_path,
+    )
+
+    gemini_prompts: list[str] = []
+    spoken_replies: list[str] = []
+    played_turn_counts: list[int] = []
+    speaker_stop_calls = 0
+
+    class _FakeGemini:
+        def __init__(self, _s: Settings) -> None:
+            return None
+
+        async def generate_reply(self, user_text: str, **_kw: Any) -> str:
+            gemini_prompts.append(user_text)
+            if "explain onboarding" in user_text.lower():
+                return "Let me explain onboarding in detail. Second sentence continues."
+            return "Your classes start next Monday."
+
+        def reset_conversation_history(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeTTS:
+        def __init__(self, _s: Settings) -> None:
+            return None
+
+        async def synthesize(self, text: str, **_kw: Any) -> TTSResult:
+            spoken_replies.append(text)
+            return TTSResult(
+                samples=np.zeros(400, dtype=np.int16),
+                sample_rate=16000,
+                channels=1,
+                language_code="en-IN",
+                duration_seconds=0.05,
+            )
+
+        async def close(self) -> None:
+            return None
+
+    class _InteractiveSpeaker:
+        def __init__(self) -> None:
+            self.is_playing = False
+            self.current_playback_rms = 0.0
+            self.play_started = asyncio.Event()
+            self._stop_event = asyncio.Event()
+            self.turn_plays = 0
+
+        def stop(self) -> None:
+            nonlocal speaker_stop_calls
+            speaker_stop_calls += 1
+            self.is_playing = False
+            self._stop_event.set()
+
+        async def play(self, *_a: Any, turn_id: int | None = None, should_continue: Any = None, **_kw: Any) -> Any:
+            self.turn_plays += 1
+            played_turn_counts.append(turn_id or 0)
+            self.is_playing = True
+            self._stop_event.clear()
+            self.play_started.set()
+            try:
+                if self.turn_plays == 1:
+                    # Wait until interrupted cleanly (or timeout if un-interrupted).
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    if self._stop_event.is_set() or (
+                        should_continue is not None and not should_continue()
+                    ):
+                        return SimpleNamespace(
+                            interrupted=True, duration_seconds=0.02, underflow_count=0
+                        )
+                return SimpleNamespace(interrupted=False, duration_seconds=0.05, underflow_count=0)
+            finally:
+                self.is_playing = False
+
+    class _FakeMic:
+        capture_sample_rate = 16000
+        capture_channels = 1
+        needs_resampling = False
+
+        def resolve_device(self) -> Any:
+            return SimpleNamespace(index=0, name="DummyMic", is_default=False)
+
+        def close(self) -> None:
+            return None
+
+    speaker_ref: dict[str, _InteractiveSpeaker] = {}
+    orig_speaker_cls = _InteractiveSpeaker
+
+    def _speaker_factory() -> _InteractiveSpeaker:
+        sp = orig_speaker_cls()
+        speaker_ref["sp"] = sp
+        return sp
+
+    async def _fake_stream(
+        _settings: Settings,
+        _mic: Any,
+        _logger: Any,
+        stop_event: asyncio.Event,
+        *,
+        display: Any,
+        stream_ready_event: asyncio.Event,
+        **_kw: Any,
+    ) -> None:
+        stream_ready_event.set()
+        display.handle_event(
+            TranscriptEvent(kind="final", text="Please explain onboarding", utterance_idx=0, language="en-IN")
+        )
+        await asyncio.wait_for(speaker_ref["sp"].play_started.wait(), timeout=2.0)
+        # Step 1: 2 words during playback must NOT stop playback.
+        display.handle_event(
+            TranscriptEvent(kind="partial", text="Haan ji", utterance_idx=1, language="en-IN")
+        )
+        await asyncio.sleep(0.03)
+        assert speaker_stop_calls == 0
+
+        # Step 2: > 6 words during playback MUST stop playback immediately!
+        display.handle_event(
+            TranscriptEvent(
+                kind="partial",
+                text="Excuse me Sara I have one quick question about",
+                utterance_idx=2,
+                language="en-IN",
+            )
+        )
+        await asyncio.sleep(0.03)
+        assert speaker_stop_calls >= 1
+
+        # Step 3: User completes their question -> agent listens and answers it.
+        display.handle_event(
+            TranscriptEvent(
+                kind="final",
+                text="Excuse me Sara I have one quick question about my classes.",
+                utterance_idx=2,
+                language="en-IN",
+            )
+        )
+        await asyncio.sleep(0.15)
+        stop_event.set()
+
+    monkeypatch.setattr(app_main, "GeminiLLM", _FakeGemini)
+    monkeypatch.setattr(app_main, "SarvamTTS", _FakeTTS)
+    monkeypatch.setattr(app_main, "SpeakerPlayer", _speaker_factory)
+    monkeypatch.setattr(app_main, "MicrophoneInput", lambda **_kw: _FakeMic())
+    monkeypatch.setattr(app_main, "_run_streaming_session", _fake_stream)
+
+    from storage import SQLiteCallStorage
+
+    rc = asyncio.run(
+        app_main.run_realtime_stt(
+            settings,
+            logging.getLogger("test_e2e_barge_in"),
+            storage=SQLiteCallStorage(tmp_path / "barge_in.db"),
+        )
+    )
+    assert rc == 0
+    assert gemini_prompts == [
+        "Please explain onboarding",
+        "Excuse me Sara I have one quick question about my classes.",
+    ]
+    assert "Your classes start next Monday." in spoken_replies
+    assert played_turn_counts == [1, 2]  # Sentence 2 of Turn 1 never started playback
 
 
 def test_acoustic_energy_alone_forwards_to_stt_without_stopping_speaker() -> None:

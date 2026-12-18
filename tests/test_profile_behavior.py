@@ -42,35 +42,35 @@ def test_repo_profiles_declare_profile_driven_settings(tmp_path: Path) -> None:
     assert post_adm.role_adapter == "post_admission"
     assert "full_name" in post_adm.context_fields
 
-    pre = registry.resolve("sara_pre_counselling").profile
-    assert pre.mode_label == "Pre-Counselling"
-    assert pre.summary_prompt == "prompts/pre_counselling_summary_prompt.txt"
-    assert pre.close_on == ("not_interested",)
+    pre = registry.resolve("pre_admission").profile
+    assert pre.mode_label == "Pre-Admission"
+    assert pre.summary_prompt == "prompts/pre_admission_summary_prompt.txt"
+    assert pre.close_on == ("not_interested", "wrong_person")
     assert pre.accepts_student_file is False
-    assert pre.role_adapter == "pre_counselling"
+    assert pre.role_adapter == "generic"
     assert pre.proactive_opening is True
-    assert pre.context_fields == ("student_name", "course_name", "assigned_counselor_name")
+    assert pre.context_fields == ("student_name", "course_name")
 
     creator = registry.resolve("sara_creator_club").profile
     assert creator.mode_label == "Creator Club"
     assert creator.summary_prompt is None
     assert "{student_name}" in (creator.opening_greeting or "")
-    assert creator.close_on == ()
+    assert creator.close_on == ("not_interested", "wrong_person")
     assert creator.accepts_student_file is True
     assert creator.role_adapter == "generic"
     assert creator.proactive_opening is True
     assert creator.context_fields == ("student_name",)
 
     loaded_pre = app_main._resolve_cli_agent_profile(
-        app_main._parse_args(["--agent", "sara_pre_counselling"]),
+        app_main._parse_args(["--agent", "pre_admission"]),
         base_settings=base,
     )
-    assert loaded_pre.settings.agent_close_on == ("not_interested",)
+    assert loaded_pre.settings.agent_close_on == ("not_interested", "wrong_person")
     assert loaded_pre.settings.agent_summary_prompt_path == (
-        BASE_DIR / "prompts" / "pre_counselling_summary_prompt.txt"
+        BASE_DIR / "prompts" / "pre_admission_summary_prompt.txt"
     ).resolve()
     assert loaded_pre.settings.agent_accepts_student_file is False
-    assert loaded_pre.settings.agent_role_adapter == "pre_counselling"
+    assert loaded_pre.settings.agent_role_adapter == "generic"
 
 
 def test_misspelled_profile_key_fails_with_clear_configuration_error(tmp_path: Path) -> None:

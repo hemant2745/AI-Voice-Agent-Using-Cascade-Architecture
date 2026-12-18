@@ -17,6 +17,8 @@ from security import (
     SecurityPolicy,
     SecurityState,
 )
+from security.input_gate import has_third_party_relation_claim
+from workflows.stages import resolve_turn_language
 
 _DEFAULT_WRONG_PERSON_REPLY = (
     "कोई बात नहीं। असुविधा के लिए क्षमा कीजिए। धन्यवाद।"
@@ -142,23 +144,98 @@ _EXPLICIT_WRONG_PERSON_IDENTITY_HINTS = (
     "bahar hai",
     "bahar gaya",
     "bahar gayi",
-    "brother",
-    "sister",
-    "father",
-    "mother",
-    "parent",
-    "husband",
-    "wife",
-    "friend",
-    "bhai",
-    "behen",
-    "papa",
-    "mummy",
-    "भाई",
-    "बहन",
-    "पापा",
-    "मम्मी",
-    "दोस्त",
+    "brother speaking",
+    "sister speaking",
+    "father speaking",
+    "mother speaking",
+    "parent speaking",
+    "husband speaking",
+    "wife speaking",
+    "friend speaking",
+    "his brother",
+    "her brother",
+    "his sister",
+    "her sister",
+    "his father",
+    "her father",
+    "his mother",
+    "her mother",
+    "uska bhai",
+    "unka bhai",
+    "uski behen",
+    "unki behen",
+    "unke papa",
+    "unki mummy",
+    "उसका भाई",
+    "उनका भाई",
+    "उसकी बहन",
+    "उनकी बहन",
+    "उनके पापा",
+    "उनकी मम्मी",
+    "का भाई",
+    "की बहन",
+)
+
+
+_POST_VERIFICATION_WRONG_PERSON_HINTS = (
+    "not me",
+    "this is not",
+    "wrong number",
+    "wrong person",
+    "galat number",
+    "गलत नंबर",
+    "गलत व्यक्ति",
+    "not available",
+    "unavailable",
+    "not at home",
+    "not home",
+    "ghar par nahi",
+    "ghar pe nahi",
+    "घर पर नहीं",
+    "उपलब्ध नहीं",
+    "bahar hai",
+    "bahar gaya",
+    "bahar gayi",
+    "woh nahi",
+    "wo nahi",
+    "वह नहीं",
+    "वो नहीं",
+    "his brother",
+    "her brother",
+    "his sister",
+    "her sister",
+    "his father",
+    "her father",
+    "his mother",
+    "her mother",
+    "his parent",
+    "her parent",
+    "his friend",
+    "her friend",
+    "brother speaking",
+    "sister speaking",
+    "father speaking",
+    "mother speaking",
+    "parent speaking",
+    "husband speaking",
+    "wife speaking",
+    "friend speaking",
+    "speaking on behalf",
+    "calling on behalf",
+    "uska bhai",
+    "unka bhai",
+    "uski behen",
+    "unki behen",
+    "unke papa",
+    "unki mummy",
+    "उसका भाई",
+    "उनका भाई",
+    "उसकी बहन",
+    "उनकी बहन",
+    "उनके पापा",
+    "उनकी मम्मी",
+    "का भाई",
+    "की बहन",
 )
 
 
@@ -172,6 +249,12 @@ def format_context_field_label(field_name: str) -> str:
         return _FIELD_DISPLAY_LABELS[field_name]
     parts = [part for part in field_name.strip().split("_") if part]
     return " ".join(part.capitalize() for part in parts) if parts else field_name
+
+
+_DECLINE_PIVOT_RE = re.compile(
+    r"(?:\b(?:but|however|except|lekin|par|magar)\b|लेकिन|मगर)",
+    re.IGNORECASE,
+)
 
 
 def classify_user_close_intent(
@@ -189,6 +272,10 @@ def classify_user_close_intent(
     if _contains_any(lowered, _UNSURE_PATTERNS):
         return "unsure"
     if _contains_any(lowered, _EXPLICIT_DECLINE_PATTERNS):
+        # Topic-scoped declines paired with a question or contrast pivot (e.g.
+        # "not interested in that group, but what about fees") must stay open.
+        if _looks_like_question(cleaned) or _DECLINE_PIVOT_RE.search(cleaned) is not None:
+            return "continue"
         return "not_interested"
     if allow_standalone_no and stage != "identity_check" and _STANDALONE_NO_RE.match(cleaned):
         return "not_interested"
@@ -236,6 +323,57 @@ def _collect_protected_context_values(
     return tuple(protected)
 
 
+_PURE_PERMISSION_REPLY_RE = re.compile(
+    r"^(?:"
+    r"yes|yeah|yep|ok|okay|sure|fine|go ahead|please|tell me|"
+    r"haan|han|haanji|hanji|haan\s+ji|han\s+ji|"
+    r"ji|ji\s+haan|ji\s+han|ji\s+bataiye|ji\s+boliye|ji\s+kahiye|"
+    r"batao|bataiye|bolo|boliye|kahiye|chaliye|aage\s+boliye|"
+    r"haan\s+bolo|haan\s+boliye|haan\s+batao|haan\s+bataiye|"
+    r"haan\s+ho\s+sakti\s+hai(?:\s+batao|\s+bataiye|\s+boliye)?|"
+    r"ho\s+sakti\s+hai(?:\s+batao|\s+bataiye|\s+boliye)?|"
+    r"हाँ|हां|हाँ\s+जी|हां\s+जी|जी|जी\s+हाँ|जी\s+हां|"
+    r"जी\s+बताइए|जी\s+बोलिए|जी\s+कहिए|बताइए|बताओ|बोलिए|बोलो|कहिए|चलिए|"
+    r"हाँ\s+बताइए|हाँ\s+बताओ|हाँ\s+बोलिए|हाँ\s+बोलो|हाँ\s+बिल्कुल|"
+    r"हाँ\s+हो\s+सकती\s+है(?:[,\s]+(?:बताइए|बताओ|बोलिए))?|"
+    r"हो\s+सकती\s+है(?:[,\s]+(?:बताइए|बताओ|बोलिए))?"
+    r")(?:[\s,.।!]*)$",
+    re.IGNORECASE,
+)
+
+
+_LATIN_QUESTION_HINT_RE = re.compile(
+    r"\b(?:what|which|why|how|when|where|who|whom|whose|fees?|cost|price|explain|"
+    r"kya|kaun|kaunsa|kaun\s+sa|konsa|kis|kisko|kiske|kahan|kab|kaisa|kaise|kaisi|"
+    r"kitna|kitni|kitne|kyun|kyu)\b",
+    re.IGNORECASE,
+)
+_DEVANAGARI_QUESTION_HINT_RE = re.compile(
+    r"(?:क्या|कौन|कौनसा|कौन\s+सा|किस|किसको|किसके|कहाँ|कहां|कब|कैसा|कैसे|कैसी|"
+    r"कितना|कितनी|कितने|क्यों|किसलिए)"
+)
+
+
+def _looks_like_question(text: str) -> bool:
+    """Return True when caller text asks a question, even if STT omitted '?'."""
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if "?" in cleaned:
+        return True
+    if _LATIN_QUESTION_HINT_RE.search(cleaned) is not None:
+        return True
+    return _DEVANAGARI_QUESTION_HINT_RE.search(cleaned) is not None
+
+
+def _is_pure_permission_reply(text: str) -> bool:
+    """Return True only when caller gives pure 2-minute permission without questions."""
+    cleaned = text.strip()
+    if not cleaned or _looks_like_question(cleaned):
+        return False
+    return _PURE_PERMISSION_REPLY_RE.match(cleaned) is not None
+
+
 class GenericRoleAdapter:
     """Profile-driven `TurnRoleAdapter` with Python identity gate and `close_on` rules."""
 
@@ -254,6 +392,8 @@ class GenericRoleAdapter:
         secrets_to_redact: tuple[str, ...] = (),
         wrong_person_reply: str = _DEFAULT_WRONG_PERSON_REPLY,
         initial_stage: str = "identity_check",
+        stage_1b_fast_reply: str | None = None,
+        stage_2_fast_reply: str | None = None,
     ) -> None:
         self._context_data: dict[str, Any] = dict(context_data) if context_data else {}
         self._context_fields: tuple[str, ...] = tuple(context_fields)
@@ -290,10 +430,24 @@ class GenericRoleAdapter:
         self._output_gate = OutputSecurityGate(self._policy)
         self._on_history_reset: Callable[[], None] | None = None
         self._stage: str = initial_stage
+        self._stage_1b_fast_reply: str | None = (
+            stage_1b_fast_reply.strip()
+            if isinstance(stage_1b_fast_reply, str) and stage_1b_fast_reply.strip()
+            else None
+        )
+        self._stage_2_fast_reply: str | None = (
+            stage_2_fast_reply.strip()
+            if isinstance(stage_2_fast_reply, str) and stage_2_fast_reply.strip()
+            else None
+        )
+        self._stage_1b_sent: bool = False
+        self._stage_2_sent: bool = False
+        self._non_question_turns_after_greeting: int = 0
         self._pending_close: bool = False
         self._call_closed: bool = False
         self._wrong_person_detected: bool = False
         self._last_reply_privacy_blocked: bool = False
+        self._active_language: str | None = None
 
     @property
     def security_policy(self) -> SecurityPolicy:
@@ -325,7 +479,7 @@ class GenericRoleAdapter:
 
     @property
     def active_language(self) -> str | None:
-        return None
+        return self._active_language
 
     @property
     def stage_label(self) -> str | None:
@@ -383,6 +537,8 @@ class GenericRoleAdapter:
         lines = ["Mode: GENERAL"]
         if self._mode_label:
             lines.append(f"Agent Mode: {self._mode_label}")
+        if self._active_language is not None:
+            lines.append(f"Active Language: {self._active_language}")
 
         verified = self.identity_verified
         if self.wrong_person_detected:
@@ -408,8 +564,8 @@ class GenericRoleAdapter:
         return "\n".join(lines)
 
     def _allow_standalone_no(self) -> bool:
-        """Allow bare 'no'/'nahi' to trigger decline only past the initial identity check."""
-        return self._stage != "identity_check"
+        """Keep bare 'no'/'nahi' open in GenericRoleAdapter; subclasses may override."""
+        return False
 
     def _update_stage_for_intent(self, intent: str) -> None:
         """Update conversation stage cleanly based on deterministic intent classification."""
@@ -431,8 +587,15 @@ class GenericRoleAdapter:
         language_confidence: float | None = None,
     ) -> PreparedTurn:
         """Enforce identity gate, `close_on` intent rules, and build sanitized `PreparedTurn`."""
-        del detected_language, language_confidence
         cleaned = user_text.strip()
+        if cleaned:
+            self._active_language = resolve_turn_language(
+                cleaned,
+                current_language=self._active_language or "hi-IN",
+                detected_language=detected_language,
+                language_confidence=language_confidence,
+                student_name=" ".join(self._target_names) if self._target_names else None,
+            )
         if self.is_call_closed:
             return PreparedTurn(
                 user_text=cleaned,
@@ -445,7 +608,8 @@ class GenericRoleAdapter:
                 call_closed=True,
                 wrong_person_detected=self.wrong_person_detected,
                 stage_label=self._stage,
-                skip_history_commit=self.wrong_person_detected or not self.identity_verified,
+                active_language=self._active_language,
+                skip_history_commit=self.wrong_person_detected or self.is_call_closed,
             )
 
         intent = classify_user_close_intent(
@@ -460,13 +624,15 @@ class GenericRoleAdapter:
             for part in re.findall(r"[a-zA-Z\u0900-\u097F0-9]+", name)
             if len(part) >= 2
         }
-        has_explicit_identity_hint = _contains_any(
-            lowered, _EXPLICIT_WRONG_PERSON_IDENTITY_HINTS
-        ) or any(
-            (re.search(rf"\b{re.escape(tok)}\b", lowered) is not None)
-            if tok.isascii()
-            else (tok in lowered)
-            for tok in target_name_tokens
+        has_explicit_identity_hint = (
+            _contains_any(lowered, _EXPLICIT_WRONG_PERSON_IDENTITY_HINTS)
+            or has_third_party_relation_claim(cleaned)
+            or any(
+                (re.search(rf"\b{re.escape(tok)}\b", lowered) is not None)
+                if tok.isascii()
+                else (tok in lowered)
+                for tok in target_name_tokens
+            )
         )
         bypass_identity_match_for_non_identity_intent = (
             intent in ("unsure", "counsellor_requested", "not_interested")
@@ -478,6 +644,7 @@ class GenericRoleAdapter:
             and not self._security_state.locked_down
             and not self._security_state.wrong_person_detected
         ):
+            was_verified_before = self.identity_verified
             gate_res = InputGateResult(
                 action=InputGateAction.ALLOW,
                 identity_verified=self._security_state.identity_verified,
@@ -486,6 +653,7 @@ class GenericRoleAdapter:
                 reset_history_required=False,
             )
         else:
+            was_verified_before = self.identity_verified
             awaiting_identity = (
                 self._require_identity_verification
                 and not self._security_state.identity_verified
@@ -501,6 +669,7 @@ class GenericRoleAdapter:
                 self._require_identity_verification
                 and self._security_state.identity_verified
                 and gate_res.action != InputGateAction.WRONG_PERSON
+                and _contains_any(lowered, _POST_VERIFICATION_WRONG_PERSON_HINTS)
                 and self._input_gate.classify_identity(cleaned) == "wrong_person"
             ):
                 self._security_state.lock_down_wrong_person()
@@ -531,12 +700,67 @@ class GenericRoleAdapter:
                 call_closed=self.is_call_closed,
                 wrong_person_detected=True,
                 stage_label=self._stage,
+                active_language=self._active_language,
                 input_gate_result=gate_res,
                 skip_history_commit=True,
             )
 
         self._pending_close = False
         self._update_stage_for_intent(intent)
+
+        if (
+            self._stage_1b_fast_reply is not None
+            and not self._stage_1b_sent
+            and not was_verified_before
+            and self.identity_verified
+            and not _looks_like_question(cleaned)
+            and intent not in ("not_interested", "counsellor_requested", "unsure")
+            and not _contains_any(
+                lowered,
+                ("busy", "later", "call back", "callback", "व्यस्त", "बाद में", "कॉल बैक"),
+            )
+        ):
+            self._stage_1b_sent = True
+            self._stage = "active"
+            return PreparedTurn(
+                user_text=cleaned,
+                runtime_context=self._build_runtime_context(),
+                forced_reply=self._stage_1b_fast_reply,
+                call_closed=self.is_call_closed,
+                wrong_person_detected=False,
+                stage_label=self._stage,
+                active_language=self._active_language,
+                input_gate_result=gate_res,
+                skip_history_commit=False,
+            )
+
+        if (
+            self._stage_2_fast_reply is not None
+            and not self._stage_2_sent
+            and (self._stage_1b_sent or self._non_question_turns_after_greeting >= 1)
+            and intent not in ("not_interested", "counsellor_requested", "unsure")
+            and _is_pure_permission_reply(cleaned)
+        ):
+            self._stage_2_sent = True
+            self._stage = "active"
+            return PreparedTurn(
+                user_text=cleaned,
+                runtime_context=self._build_runtime_context(),
+                forced_reply=self._stage_2_fast_reply,
+                call_closed=self.is_call_closed,
+                wrong_person_detected=False,
+                stage_label=self._stage,
+                active_language=self._active_language,
+                input_gate_result=gate_res,
+                skip_history_commit=False,
+            )
+
+        if not _looks_like_question(cleaned) and intent not in (
+            "not_interested",
+            "counsellor_requested",
+            "unsure",
+        ):
+            self._non_question_turns_after_greeting += 1
 
         if intent == "not_interested" and "not_interested" in self._close_on:
             self._stage = "call_closure"
@@ -552,7 +776,7 @@ class GenericRoleAdapter:
 
         skip_commit = bool(
             self._require_identity_verification
-            and (not self.identity_verified or self.wrong_person_detected)
+            and (self.wrong_person_detected or self.is_call_closed)
         )
         return PreparedTurn(
             user_text=cleaned,
@@ -560,6 +784,7 @@ class GenericRoleAdapter:
             call_closed=self.is_call_closed,
             wrong_person_detected=self.wrong_person_detected,
             stage_label=self._stage,
+            active_language=self._active_language,
             input_gate_result=gate_res,
             skip_history_commit=skip_commit,
         )

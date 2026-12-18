@@ -7,7 +7,7 @@
   "opening_greeting": "नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या मेरी बात {student_name} जी से हो रही है?",
   "fallback_opening_greeting": "नमस्ते, मैं College Vidya से Sara बात कर रही हूँ। क्या आप अभी एक मिनट के लिए बात करने के लिए free हैं?",
   "context_fields": ["student_name"],
-  "close_on": [],
+  "close_on": ["not_interested", "wrong_person"],
   "accepts_student_file": true,
   "role_adapter": "generic",
   "proactive_opening": true,

@@ -1,0 +1,33 @@
+{
+  "agent_id": "pre_admission",
+  "aliases": [
+    "sara_pre_admission",
+    "lead_qualification"
+  ],
+  "agent_name": "Sara",
+  "mode_label": "Pre-Admission",
+  "prompt_path": "prompts/pre_admission_system_prompt.txt",
+  "summary_prompt": "prompts/pre_admission_summary_prompt.txt",
+  "summary_schema": "generic",
+  "opening_greeting": "नमस्ते, मैं कॉलेज विद्या से सारा बात कर रही हूँ। क्या मेरी बात {student_name} जी से हो रही है?",
+  "fallback_opening_greeting": "नमस्ते, मैं कॉलेज विद्या से सारा बात कर रही हूँ। क्या मेरी बात उस व्यक्ति से हो रही है जिन्होंने हाल ही में College Vidya में कोर्स के लिए inquiry की थी?",
+  "context_fields": [
+    "student_name",
+    "course_name"
+  ],
+  "close_on": [
+    "not_interested",
+    "wrong_person"
+  ],
+  "accepts_student_file": false,
+  "role_adapter": "generic",
+  "proactive_opening": true,
+  "stt_language": "auto",
+  "tts_language_mode": "auto",
+  "tts_pace": 1.15,
+  "runtime_metadata": {
+    "role": "pre_admission",
+    "purpose": "lead_qualification_and_readiness",
+    "enable_post_call_summary_llm": true
+  }
+}

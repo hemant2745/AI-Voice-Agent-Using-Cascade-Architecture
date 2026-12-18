@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from conversation.filters import (
@@ -16,18 +17,79 @@ from conversation.filters import (
 
 logger = logging.getLogger("college_vidya_agent.barge_in")
 
+MIN_BARGE_IN_MEANINGFUL_WORDS = 7
+
 _TERMINAL_PUNCT_RE = re.compile(r"[.?!।]\s*$")
-_NON_INTERRUPTING_SHORT_ACKS = _VALID_SHORT_RESPONSES | frozenset(
+_NON_INTERRUPTING_SHORT_ACKS = _VALID_SHORT_RESPONSES
+DEFAULT_SHORT_STOP_PHRASES: frozenset[str] = frozenset(
     {
-        "rukiye",
         "wait",
+        "stop",
         "hold on",
-        "one second",
-        "ek second",
+        "pause",
+        "ruko",
+        "rukiye",
         "ek minute",
+        "ek second",
+        "one minute",
+        "one second",
+        "thodi der",
+        "suno",
+        "suniye",
+        "excuse me",
+        "रुको",
         "रुकिए",
-        "एक सेकंड",
         "एक मिनट",
+        "एक सेकंड",
+        "सुनो",
+        "सुनिए",
+        "ठहरिए",
+    }
+)
+_SHORT_QUESTION_WORDS: frozenset[str] = frozenset(
+    {
+        "what",
+        "which",
+        "why",
+        "how",
+        "when",
+        "where",
+        "who",
+        "whom",
+        "whose",
+        "fees",
+        "fee",
+        "cost",
+        "price",
+        "kya",
+        "kaun",
+        "kaunsa",
+        "konsa",
+        "kis",
+        "kisko",
+        "kiske",
+        "kahan",
+        "kab",
+        "kaisa",
+        "kaise",
+        "kaisi",
+        "kitna",
+        "kitni",
+        "kitne",
+        "kyun",
+        "kyu",
+        "क्या",
+        "कौन",
+        "कौनसा",
+        "कैसा",
+        "कैसे",
+        "कब",
+        "कहाँ",
+        "कितना",
+        "कितनी",
+        "कितने",
+        "क्यों",
+        "किस",
     }
 )
 
@@ -50,20 +112,53 @@ def count_meaningful_words(text: str) -> int:
     return sum(1 for tok in tokens if not _is_filler_token(tok))
 
 
+def _matches_short_stop_phrase(
+    meaningful_tokens: list[str],
+    normalized: str,
+    stop_phrases: frozenset[str],
+) -> bool:
+    """Return True when a short utterance asks the agent to wait/stop."""
+    if not stop_phrases:
+        return False
+    if normalized in stop_phrases:
+        return True
+    lowered_tokens = [tok.lower() for tok in meaningful_tokens]
+    for phrase in stop_phrases:
+        phrase_parts = phrase.split()
+        if not phrase_parts:
+            continue
+        if len(phrase_parts) == 1 and phrase_parts[0] in lowered_tokens:
+            return True
+        if len(phrase_parts) > 1 and phrase in normalized:
+            return True
+    return False
+
+
+def _is_short_question_phrase(
+    cleaned: str,
+    meaningful_tokens: list[str],
+    normalized: str,
+) -> bool:
+    """Return True when a short utterance is a genuine question (with or without '?')."""
+    if normalized in _NON_INTERRUPTING_SHORT_ACKS:
+        return False
+    if "?" in cleaned:
+        return True
+    return any(tok.lower() in _SHORT_QUESTION_WORDS for tok in meaningful_tokens)
+
+
 def evaluate_barge_in_transcript(
     text: str,
     *,
     is_final: bool,
     vad_ended: bool = False,
+    min_meaningful_words: int = MIN_BARGE_IN_MEANINGFUL_WORDS,
+    allow_short_stop_phrases: bool = True,
+    allow_short_questions: bool = True,
+    stop_phrases: Iterable[str] | None = None,
 ) -> BargeInTranscriptDecision:
-    """Decide whether recognized STT text constitutes a genuine barge-in interruption.
-
-    Rules:
-    1. >= 5 meaningful (non-filler) words in the current utterance -> interrupt.
-    2. < 5 meaningful words -> interrupt ONLY when STT finalized the utterance
-       (`is_final=True`) with reliable sentence-completion evidence (not a bare
-       acknowledgement/filler/short-interjection like "Haan", "Ji, okay", "Rukiye").
-    """
+    """Decide whether recognized STT text constitutes a genuine barge-in interruption."""
+    del is_final, vad_ended
     cleaned = text.strip()
     if not cleaned or is_punctuation_only(cleaned) or is_meaningless_filler(cleaned):
         return BargeInTranscriptDecision(
@@ -82,7 +177,8 @@ def evaluate_barge_in_transcript(
             meaningful_word_count=0,
         )
 
-    if word_count >= 5:
+    threshold = max(1, int(min_meaningful_words))
+    if word_count >= threshold:
         return BargeInTranscriptDecision(
             should_interrupt=True,
             reason="min_meaningful_words_reached",
@@ -97,33 +193,58 @@ def evaluate_barge_in_transcript(
             meaningful_word_count=word_count,
         )
 
-    if is_final:
-        has_question = "?" in cleaned
-        has_terminal_punct = bool(_TERMINAL_PUNCT_RE.search(cleaned))
-        if has_question and word_count >= 2:
-            return BargeInTranscriptDecision(
-                should_interrupt=True,
-                reason="final_complete_question",
-                meaningful_word_count=word_count,
-            )
-        if word_count >= 3 and (has_terminal_punct or vad_ended):
-            return BargeInTranscriptDecision(
-                should_interrupt=True,
-                reason="final_complete_sentence",
-                meaningful_word_count=word_count,
-            )
+    active_stop_phrases = (
+        frozenset(p.strip().lower() for p in stop_phrases if isinstance(p, str) and p.strip())
+        | DEFAULT_SHORT_STOP_PHRASES
+        if stop_phrases is not None
+        else DEFAULT_SHORT_STOP_PHRASES
+    )
+    if allow_short_stop_phrases and _matches_short_stop_phrase(
+        meaningful_tokens, normalized, active_stop_phrases
+    ):
+        return BargeInTranscriptDecision(
+            should_interrupt=True,
+            reason="short_stop_phrase",
+            meaningful_word_count=word_count,
+        )
+
+    if allow_short_questions and _is_short_question_phrase(
+        cleaned, meaningful_tokens, normalized
+    ):
+        return BargeInTranscriptDecision(
+            should_interrupt=True,
+            reason="short_question_phrase",
+            meaningful_word_count=word_count,
+        )
 
     return BargeInTranscriptDecision(
         should_interrupt=False,
-        reason="below_word_threshold_and_incomplete",
+        reason="below_word_threshold",
         meaningful_word_count=word_count,
     )
 
 
 class SentenceAwareBargeInController:
-    """Coordinates acoustic candidate forwarding and sentence-boundary interruption."""
+    """Coordinates acoustic candidate forwarding and configurable immediate barge-in."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_interrupt: Callable[[BargeInTranscriptDecision], None] | None = None,
+        min_meaningful_words: int = MIN_BARGE_IN_MEANINGFUL_WORDS,
+        allow_short_stop_phrases: bool = True,
+        allow_short_questions: bool = True,
+        stop_phrases: Iterable[str] | None = None,
+    ) -> None:
+        self._on_interrupt = on_interrupt
+        self._min_meaningful_words = max(1, int(min_meaningful_words))
+        self._allow_short_stop_phrases = bool(allow_short_stop_phrases)
+        self._allow_short_questions = bool(allow_short_questions)
+        self._stop_phrases = (
+            tuple(p.strip().lower() for p in stop_phrases if isinstance(p, str) and p.strip())
+            if stop_phrases is not None
+            else None
+        )
         self._pending_interruption: bool = False
         self._pending_reason: str | None = None
         self._pending_utterance_id: int | None = None
@@ -195,15 +316,21 @@ class SentenceAwareBargeInController:
             cleaned,
             is_final=(kind == "final"),
             vad_ended=vad_ended,
+            min_meaningful_words=self._min_meaningful_words,
+            allow_short_stop_phrases=self._allow_short_stop_phrases,
+            allow_short_questions=self._allow_short_questions,
+            stop_phrases=self._stop_phrases,
         )
         if decision.should_interrupt and not self._pending_interruption:
             self._pending_interruption = True
             self._pending_reason = decision.reason
             self._pending_utterance_id = utterance_idx
             logger.info(
-                "Sentence-aware barge-in pending (utterance=%s, reason=%s, meaningful_words=%d).",
+                "Immediate barge-in triggered (utterance=%s, reason=%s, meaningful_words=%d).",
                 utterance_idx,
                 decision.reason,
                 decision.meaningful_word_count,
             )
+            if self._on_interrupt is not None:
+                self._on_interrupt(decision)
         return decision
