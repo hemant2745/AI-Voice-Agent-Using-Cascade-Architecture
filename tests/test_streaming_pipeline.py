@@ -181,7 +181,7 @@ def test_streaming_eligibility_matrix() -> None:
     )
     assert pa_unverified.is_streaming_eligible(prepared_normal) is False
 
-    # Post-Admission verified WITH active never_disclose_values -> ineligible
+    # Post-Admission verified WITH active never_disclose_values -> eligible via streaming output gate
     pa_verified_with_never_disclose = ConversationEngine(
         fake_llm,
         security_policy=SecurityPolicy(
@@ -191,7 +191,30 @@ def test_streaming_eligibility_matrix() -> None:
         ),
         security_state=SecurityState(identity_verified=True),
     )
-    assert pa_verified_with_never_disclose.is_streaming_eligible(prepared_normal) is False
+    assert pa_verified_with_never_disclose.is_streaming_eligible(prepared_normal) is True
+
+    # Wrong-person or locked-down post-admission -> fail closed (ineligible) even if verified flag set
+    pa_wrong_person = ConversationEngine(
+        fake_llm,
+        security_policy=SecurityPolicy(
+            require_identity_verification=True,
+            protected_values=("Aarav Sharma",),
+            never_disclose_values=("9876543210",),
+        ),
+        security_state=SecurityState(identity_verified=True, wrong_person_detected=True),
+    )
+    assert pa_wrong_person.is_streaming_eligible(prepared_normal) is False
+
+    pa_locked_down = ConversationEngine(
+        fake_llm,
+        security_policy=SecurityPolicy(
+            require_identity_verification=True,
+            protected_values=("Aarav Sharma",),
+            never_disclose_values=("9876543210",),
+        ),
+        security_state=SecurityState(identity_verified=True, locked_down=True),
+    )
+    assert pa_locked_down.is_streaming_eligible(prepared_normal) is False
 
     # Pre-Counselling active -> eligible; terminal closure -> ineligible
     pc_adapter = PreCounsellingAdapter(base_runtime_context="Mode: PRE_COUNSELLING")

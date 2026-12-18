@@ -116,6 +116,7 @@ DEFAULT_SARVAM_TTS_PITCH = 0.0
 DEFAULT_SARVAM_TTS_LOUDNESS = 1.0
 DEFAULT_SARVAM_TTS_TEMPERATURE = 0.6
 DEFAULT_TTS_POST_PLAYBACK_DELAY_SECONDS = 0.15
+DEFAULT_STREAMING_BACKCHANNEL_DELAY_SECONDS = 1.35
 
 DEFAULT_AUDIO_SAMPLE_RATE = 16000
 DEFAULT_AUDIO_CHANNELS = 1
@@ -190,6 +191,7 @@ class Settings:
     sarvam_tts_loudness: float = DEFAULT_SARVAM_TTS_LOUDNESS
     sarvam_tts_temperature: float = DEFAULT_SARVAM_TTS_TEMPERATURE
     tts_post_playback_delay_seconds: float = DEFAULT_TTS_POST_PLAYBACK_DELAY_SECONDS
+    streaming_backchannel_delay_seconds: float = DEFAULT_STREAMING_BACKCHANNEL_DELAY_SECONDS
     audio_sample_rate: int = DEFAULT_AUDIO_SAMPLE_RATE
     audio_channels: int = DEFAULT_AUDIO_CHANNELS
     audio_chunk_duration_ms: int = DEFAULT_AUDIO_CHUNK_DURATION_MS
@@ -653,6 +655,15 @@ def load_settings(
             f"Invalid TTS_POST_PLAYBACK_DELAY_SECONDS '{tts_post_playback_delay_seconds}'. Must be >= 0."
         )
 
+    streaming_backchannel_delay_seconds = _parse_float_env(
+        "STREAMING_BACKCHANNEL_DELAY_SECONDS",
+        DEFAULT_STREAMING_BACKCHANNEL_DELAY_SECONDS,
+    )
+    if streaming_backchannel_delay_seconds < 0:
+        raise ConfigurationError(
+            f"Invalid STREAMING_BACKCHANNEL_DELAY_SECONDS '{streaming_backchannel_delay_seconds}'. Must be >= 0."
+        )
+
     return Settings(
         sarvam_api_key=sarvam_api_key,
         gemini_api_key=gemini_api_key,
@@ -680,6 +691,7 @@ def load_settings(
         sarvam_tts_loudness=sarvam_tts_loudness,
         sarvam_tts_temperature=sarvam_tts_temperature,
         tts_post_playback_delay_seconds=tts_post_playback_delay_seconds,
+        streaming_backchannel_delay_seconds=streaming_backchannel_delay_seconds,
         audio_sample_rate=audio_sample_rate,
         audio_channels=audio_channels,
         audio_chunk_duration_ms=audio_chunk_duration_ms,

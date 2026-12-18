@@ -9,6 +9,7 @@ from security.output_gate import (
     OutputGateAction,
     OutputGateResult,
     OutputSecurityGate,
+    StreamingOutputGateBuffer,
 )
 from security.policy import SecurityPolicy
 from security.state import SecurityState
@@ -20,6 +21,7 @@ __all__ = [
     "OutputGateAction",
     "OutputGateResult",
     "OutputSecurityGate",
+    "StreamingOutputGateBuffer",
     "SecurityPolicy",
     "SecurityState",
 ]

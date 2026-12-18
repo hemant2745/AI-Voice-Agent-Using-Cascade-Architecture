@@ -639,9 +639,12 @@ class ConversationEngine:
             and active_policy.require_identity_verification
             and active_state is not None
             and (
-                not active_state.identity_verified
-                or active_state.wrong_person_detected
+                active_state.wrong_person_detected
                 or active_state.locked_down
+                or (
+                    not active_state.identity_verified
+                    and (self._adapter is None or prepared.skip_history_commit)
+                )
             )
         )
         if (
@@ -738,40 +741,104 @@ class ConversationEngine:
             state = getattr(self._adapter, "_security_state", None)
         return policy, state
 
+    def _active_output_gate(self) -> OutputSecurityGate | None:
+        """Return active `OutputSecurityGate` from adapter or engine."""
+        if self._adapter is not None:
+            adapter_gate = getattr(self._adapter, "_output_gate", None)
+            if isinstance(adapter_gate, OutputSecurityGate):
+                return adapter_gate
+        return self._output_gate
+
     def is_streaming_eligible(self, prepared: PreparedTurn) -> bool:
-        """Centralized security & workflow check for sentence-level streaming."""
-        if prepared.call_closed or prepared.wrong_person_detected:
-            return False
-        if prepared.forced_reply is not None:
-            return False
-        if self.wrong_person_detected() or self.is_call_closed():
-            return False
+        """Centralized fail-closed security & workflow check for sentence-level streaming."""
+        try:
+            if prepared.call_closed or prepared.wrong_person_detected:
+                return False
+            if prepared.forced_reply is not None:
+                return False
+            if self.wrong_person_detected() or self.is_call_closed():
+                return False
 
-        if self._adapter is not None and bool(getattr(self._adapter, "_pending_close", False)):
-            return False
+            if self._adapter is not None and bool(getattr(self._adapter, "_pending_close", False)):
+                return False
+            if (prepared.stage_label or "").strip().lower() in (
+                "call_closure",
+                "wrong_person",
+                "wrong_person_closure",
+            ):
+                return False
 
-        policy, state = self._resolve_active_security_policy_and_state()
-        if policy is None:
-            return False
-        if policy.require_identity_verification and (state is None or not state.identity_verified):
-            return False
-        if policy.never_disclose_values:
-            return False
-        if (
-            policy.require_identity_verification
-            and (policy.protected_values or policy.blocked_unverified_phrases)
-            and (state is None or not state.identity_verified)
-        ):
-            return False
+            policy, state = self._resolve_active_security_policy_and_state()
+            if policy is None or state is None:
+                return False
+            if (
+                getattr(state, "wrong_person_detected", None) is not False
+                or getattr(state, "locked_down", None) is not False
+                or getattr(state, "call_closed", None) is not False
+            ):
+                return False
 
-        has_stream = callable(getattr(self._llm, "generate_stream", None)) or callable(
-            getattr(self._llm, "generate_reply_stream", None)
-        )
-        return has_stream
+            verified_flag = getattr(state, "identity_verified", None)
+            if not isinstance(verified_flag, bool):
+                return False
+            if policy.require_identity_verification and verified_flag is not True:
+                return False
+            if (
+                policy.require_identity_verification
+                and (policy.protected_values or policy.blocked_unverified_phrases)
+                and verified_flag is not True
+            ):
+                return False
+
+            gate = self._active_output_gate()
+            if gate is None or not callable(getattr(gate, "evaluate", None)):
+                return False
+            if policy.never_disclose_values and not callable(
+                getattr(gate, "has_pending_never_disclose_prefix", None)
+            ):
+                return False
+
+            has_stream = callable(getattr(self._llm, "generate_stream", None)) or callable(
+                getattr(self._llm, "generate_reply_stream", None)
+            )
+            return has_stream
+        except Exception:  # noqa: BLE001
+            return False
 
     def evaluate_stream_sentence(self, sentence: str) -> OutputGateResult:
-        """Validate a single emitted sentence through `OutputSecurityGate` before TTS."""
-        return self.evaluate_output(sentence)
+        """Validate a single emitted sentence through `OutputSecurityGate`, failing closed on errors."""
+        try:
+            return self.evaluate_output(sentence)
+        except Exception:  # noqa: BLE001
+            logger.exception("OUTPUT SECURITY GATE failed during stream check; failing closed.")
+            return OutputGateResult(
+                text=_DEFAULT_PLACEHOLDER_FALLBACK,
+                action=OutputGateAction.BLOCKED,
+                blocked=True,
+                reset_history_required=True,
+                reason="stream_gate_error",
+            )
+
+    def should_hold_stream_sentence(self, sentence: str) -> bool:
+        """Return True when a streamed sentence ends with partial protected values (fail closed)."""
+        try:
+            gate = self._active_output_gate()
+            if gate is None:
+                return False
+            return gate.has_pending_never_disclose_prefix(sentence)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def new_stream_gate_buffer(self) -> Any:
+        """Create a per-turn `StreamingOutputGateBuffer` bound to the active gate and state."""
+        gate = self._active_output_gate()
+        _policy, state = self._resolve_active_security_policy_and_state()
+        if gate is None:
+            gate = OutputSecurityGate(self._security_policy)
+        return gate.create_stream_buffer(
+            state or self._security_state,
+            evaluator=self.evaluate_stream_sentence,
+        )
 
     async def stream_llm_deltas(
         self,

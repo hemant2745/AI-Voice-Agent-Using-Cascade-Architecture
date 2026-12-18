@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from enum import Enum
 
 from security.normalization import (
+    extract_digits_including_words,
+    extract_trailing_digits_including_words,
     normalize_for_privacy_check as _normalize_for_privacy_check,
+    normalize_unicode_digits,
     strip_and_parse_workflow_metadata,
 )
 from security.policy import SecurityPolicy
@@ -24,6 +27,9 @@ _DEFAULT_SAFE_FALLBACK = (
 _DEFAULT_NEVER_DISCLOSE_FALLBACK = (
     "I cannot share personal contact details directly on this call. "
     "Our team can help connect you through the appropriate channel."
+)
+_STREAM_GATE_ERROR_FALLBACK = (
+    "I apologize, please hold on while I check that safely for you."
 )
 _SPOKEN_URL_RE = re.compile(
     r"(?:https?://[^\s<>()\"']+|www\.[^\s<>()\"']+|\b(?:t\.me|bit\.ly|wa\.me|tinyurl\.com)/[^\s<>()\"']+)",
@@ -61,18 +67,21 @@ class OutputGateResult:
 
 
 def _contains_never_disclose_value(reply_text: str, protected: str) -> bool:
-    """Match normalized substrings and digit sequences (>=7 digits) for private contacts."""
+    """Match normalized substrings, numeric digits, and spoken digit-words (>=7 digits)."""
     if not protected or not protected.strip():
         return False
     if _normalize_for_privacy_check(protected) in _normalize_for_privacy_check(reply_text):
         return True
-    protected_digits = re.sub(r"\D", "", protected)
-    reply_digits = re.sub(r"\D", "", reply_text)
+    protected_digits = re.sub(r"\D", "", normalize_unicode_digits(protected))
     if len(protected_digits) >= 7:
-        if protected_digits in reply_digits:
-            return True
-        if len(protected_digits) >= 10 and protected_digits[-10:] in reply_digits:
-            return True
+        reply_digits = re.sub(r"\D", "", normalize_unicode_digits(reply_text))
+        reply_word_digits = extract_digits_including_words(reply_text)
+        last10 = protected_digits[-10:]
+        for candidate in (reply_digits, reply_word_digits):
+            if protected_digits in candidate:
+                return True
+            if len(protected_digits) >= 10 and last10 in candidate:
+                return True
     return False
 
 
@@ -92,8 +101,8 @@ class OutputSecurityGate:
         self._normalized_never_disclose: tuple[tuple[str, str, str], ...] = tuple(
             (
                 _normalize_for_privacy_check(v),
-                re.sub(r"\D", "", v),
-                re.sub(r"\D", "", v)[-10:],
+                re.sub(r"\D", "", normalize_unicode_digits(v)),
+                re.sub(r"\D", "", normalize_unicode_digits(v))[-10:],
             )
             for v in policy.never_disclose_values
             if isinstance(v, str) and v.strip()
@@ -103,6 +112,40 @@ class OutputSecurityGate:
             for v in policy.protected_values
             if isinstance(v, str) and len(v.strip()) > 3
         )
+
+    def has_pending_never_disclose_prefix(self, text: str) -> bool:
+        """Return True when `text` ends with digits/words/tokens that could complete a protected value."""
+        if not self._normalized_never_disclose or not text or not text.strip():
+            return False
+        trailing_digits = extract_trailing_digits_including_words(text)
+        if len(trailing_digits) >= 2:
+            for _norm_val, prot_digits, prot_last10 in self._normalized_never_disclose:
+                if len(prot_digits) < 7:
+                    continue
+                if trailing_digits in prot_digits or (
+                    len(prot_last10) >= 7 and trailing_digits in prot_last10
+                ):
+                    return True
+        norm_tail = _normalize_for_privacy_check(text)
+        if len(norm_tail) >= 3:
+            tail_window = norm_tail[-48:]
+            for norm_val, prot_digits, _prot_last10 in self._normalized_never_disclose:
+                if len(norm_val) < 4 or len(prot_digits) >= 7:
+                    continue
+                max_k = min(len(norm_val) - 1, len(tail_window))
+                for k in range(3, max_k + 1):
+                    if tail_window.endswith(norm_val[:k]):
+                        return True
+        return False
+
+    def create_stream_buffer(
+        self,
+        state: SecurityState,
+        *,
+        evaluator: Callable[[str], OutputGateResult] | None = None,
+    ) -> "StreamingOutputGateBuffer":
+        """Create a per-turn trailing-buffer wrapper bound to this gate and `state`."""
+        return StreamingOutputGateBuffer(self, state, evaluator=evaluator)
 
     def _safe_fallback(self, reason: str) -> str:
         if self._fallback_fn is not None:
@@ -186,13 +229,17 @@ class OutputSecurityGate:
         # 1. Universal never-disclose check (applies before AND after verification).
         if self._normalized_never_disclose:
             normalized_for_never = _normalize_for_privacy_check(cleaned)
-            reply_digits = re.sub(r"\D", "", cleaned)
+            reply_digits = re.sub(r"\D", "", normalize_unicode_digits(cleaned))
+            reply_word_digits = extract_digits_including_words(cleaned)
             for norm_val, prot_digits, prot_last10 in self._normalized_never_disclose:
                 matched = bool(norm_val and norm_val in normalized_for_never)
                 if not matched and len(prot_digits) >= 7:
-                    matched = prot_digits in reply_digits or (
-                        len(prot_digits) >= 10 and prot_last10 in reply_digits
-                    )
+                    for candidate in (reply_digits, reply_word_digits):
+                        if prot_digits in candidate or (
+                            len(prot_digits) >= 10 and prot_last10 in candidate
+                        ):
+                            matched = True
+                            break
                 if matched:
                     logger.warning(
                         "OUTPUT SECURITY GATE: Blocked never-disclose value before TTS."
@@ -242,3 +289,117 @@ class OutputSecurityGate:
             blocked=False,
             reset_history_required=False,
         )
+
+
+class StreamingOutputGateBuffer:
+    """Bounded per-turn trailing buffer guarding cross-chunk/cross-sentence leaks."""
+
+    def __init__(
+        self,
+        gate: OutputSecurityGate,
+        state: SecurityState,
+        *,
+        evaluator: Callable[[str], OutputGateResult] | None = None,
+    ) -> None:
+        self._gate = gate
+        self._state = state
+        self._evaluator = evaluator
+        self._cumulative_raw: list[str] = []
+        self._trailing_buffer: str = ""
+        self._aborted: bool = False
+
+    def _eval(self, text: str) -> OutputGateResult:
+        if self._evaluator is not None:
+            return self._evaluator(text)
+        return self._gate.evaluate(text, self._state)
+
+    @property
+    def trailing_buffer(self) -> str:
+        return self._trailing_buffer
+
+    @property
+    def aborted(self) -> bool:
+        return self._aborted
+
+    def _fail_closed_result(self) -> OutputGateResult:
+        self._aborted = True
+        self._trailing_buffer = ""
+        return OutputGateResult(
+            text=_STREAM_GATE_ERROR_FALLBACK,
+            action=OutputGateAction.BLOCKED,
+            blocked=True,
+            reset_history_required=True,
+            reason="stream_gate_error",
+        )
+
+    def check_raw_delta(self, delta: str) -> OutputGateResult | None:
+        """Append a raw streamed delta and check cumulative buffer against protected values."""
+        if self._aborted:
+            return None
+        try:
+            if delta:
+                self._cumulative_raw.append(delta)
+            cum_res = self._eval("".join(self._cumulative_raw))
+            if cum_res.blocked:
+                self._aborted = True
+                self._trailing_buffer = ""
+                return cum_res
+            return None
+        except Exception:  # noqa: BLE001
+            return self._fail_closed_result()
+
+    def push_sentence(self, sentence: str) -> OutputGateResult | None:
+        """Buffer trailing partial protected values across chunks/sentences and evaluate safely."""
+        if self._aborted:
+            return None
+        try:
+            raw_concat = f"{self._trailing_buffer}{sentence}".strip()
+            combined = (
+                f"{self._trailing_buffer} {sentence}".strip()
+                if (self._trailing_buffer and sentence)
+                else raw_concat
+            )
+            if not combined:
+                self._trailing_buffer = ""
+                return None
+
+            cum_text = "".join(self._cumulative_raw) if self._cumulative_raw else raw_concat
+            for candidate_check in (cum_text, raw_concat):
+                gate_check = self._eval(candidate_check)
+                if gate_check.blocked:
+                    self._aborted = True
+                    self._trailing_buffer = ""
+                    return gate_check
+
+            if self._gate.has_pending_never_disclose_prefix(combined):
+                self._trailing_buffer = combined
+                return None
+
+            self._trailing_buffer = ""
+            res = self._eval(combined)
+            if res.blocked:
+                self._aborted = True
+            return res
+        except Exception:  # noqa: BLE001
+            return self._fail_closed_result()
+
+    def flush(self) -> OutputGateResult | None:
+        """Flush any held trailing text cleanly through `OutputSecurityGate`."""
+        if self._aborted:
+            self._trailing_buffer = ""
+            return None
+        pending = self._trailing_buffer.strip()
+        self._trailing_buffer = ""
+        if not pending:
+            return None
+        try:
+            cum_res = self._eval("".join(self._cumulative_raw))
+            if cum_res.blocked:
+                self._aborted = True
+                return cum_res
+            res = self._eval(pending)
+            if res.blocked:
+                self._aborted = True
+            return res
+        except Exception:  # noqa: BLE001
+            return self._fail_closed_result()

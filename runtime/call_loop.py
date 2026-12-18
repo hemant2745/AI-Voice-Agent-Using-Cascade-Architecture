@@ -2084,6 +2084,7 @@ async def _speak_tts_stream(
     language_code: str | None = None,
     barge_in_controller: SentenceAwareBargeInController | None = None,
     tts_totals: dict[str, int] | None = None,
+    backchannel_delay_seconds: float = 1.35,
 ) -> tuple[Any | None, bool, bool]:
     """Run 3-worker streaming pipeline (LLM+Splitter -> TTS -> Speaker).
 
@@ -2120,11 +2121,37 @@ async def _speak_tts_stream(
         return (
             active_state.is_generation_current(gen_id)
             and not active_engine.wrong_person_detected()
+            and security_blocked_fallback is None
         )
 
     async def _task_a_llm_and_split() -> None:
         nonlocal first_sentence_queued, generated_turn, llm_error, security_blocked_fallback, was_interrupted
         seq_idx = 0
+        new_buf_fn = getattr(active_engine, "new_stream_gate_buffer", None)
+        stream_gate_buf = new_buf_fn() if callable(new_buf_fn) else None
+
+        async def _finalize_blocked_after_stream_close(blocked_text: str) -> None:
+            nonlocal security_blocked_fallback, generated_turn, was_interrupted
+            security_blocked_fallback = blocked_text
+            _drain_queue_nowait(sentence_queue)
+            _drain_queue_nowait(audio_queue)
+            if speaker is not None:
+                speaker.stop()
+            playback_active.clear()
+            full_blocked_raw = "".join(raw_chunks)
+            if full_blocked_raw.strip() and active_state.is_generation_current(gen_id):
+                generated_turn = await active_engine.finalize_streamed_turn(
+                    prepared,
+                    full_blocked_raw,
+                    turn_id=turn_id,
+                    generation_id=gen_id,
+                )
+            if first_sentence_queued and active_state.is_generation_current(gen_id):
+                was_interrupted = True
+                active_state.interrupt(
+                    reason="mid-stream output security gate block"
+                )
+
         try:
             latency_metrics.t_llm_request = time.perf_counter()
             async for delta in active_engine.stream_llm_deltas(
@@ -2136,14 +2163,27 @@ async def _speak_tts_stream(
                 if latency_metrics.t_llm_first_token is None:
                     latency_metrics.t_llm_first_token = time.perf_counter()
                 raw_chunks.append(delta)
+                cumulative_res = (
+                    stream_gate_buf.check_raw_delta(delta)
+                    if stream_gate_buf is not None
+                    else active_engine.evaluate_stream_sentence("".join(raw_chunks))
+                )
+                if cumulative_res is not None and cumulative_res.blocked:
+                    security_blocked_fallback = cumulative_res.text
+                    break
                 for sentence in splitter.push(delta):
                     if not _still_valid():
                         was_interrupted = True
                         return
-                    gate_res = active_engine.evaluate_stream_sentence(sentence)
+                    if stream_gate_buf is not None:
+                        gate_res = stream_gate_buf.push_sentence(sentence)
+                        if gate_res is None:
+                            continue
+                    else:
+                        gate_res = active_engine.evaluate_stream_sentence(sentence)
                     if gate_res.blocked:
                         security_blocked_fallback = gate_res.text
-                        return
+                        break
                     if not gate_res.text.strip():
                         continue
                     await sentence_queue.put((gen_id, seq_idx, gate_res.text))
@@ -2152,6 +2192,12 @@ async def _speak_tts_stream(
                         latency_metrics.t_first_sentence = time.perf_counter()
                     seq_idx += 1
                     latency_metrics.queued_sentences = seq_idx
+                if security_blocked_fallback is not None:
+                    break
+
+            if security_blocked_fallback is not None:
+                await _finalize_blocked_after_stream_close(security_blocked_fallback)
+                return
 
             if not _still_valid():
                 was_interrupted = True
@@ -2159,11 +2205,39 @@ async def _speak_tts_stream(
 
             latency_metrics.t_llm_done = time.perf_counter()
             tail = splitter.flush()
-            if tail:
+            if stream_gate_buf is not None:
+                tail_res = stream_gate_buf.push_sentence(tail) if tail else None
+                if tail_res is not None and tail_res.blocked:
+                    await _finalize_blocked_after_stream_close(tail_res.text)
+                    return
+                if tail_res is not None and tail_res.text.strip() and _still_valid():
+                    await sentence_queue.put((gen_id, seq_idx, tail_res.text))
+                    if seq_idx == 0:
+                        first_sentence_queued = True
+                        latency_metrics.t_first_sentence = time.perf_counter()
+                    seq_idx += 1
+                    latency_metrics.queued_sentences = seq_idx
+                flush_res = stream_gate_buf.flush()
+                if flush_res is not None and flush_res.blocked:
+                    await _finalize_blocked_after_stream_close(flush_res.text)
+                    return
+                if flush_res is not None and flush_res.text.strip() and _still_valid():
+                    await sentence_queue.put((gen_id, seq_idx, flush_res.text))
+                    if seq_idx == 0:
+                        first_sentence_queued = True
+                        latency_metrics.t_first_sentence = time.perf_counter()
+                    seq_idx += 1
+                    latency_metrics.queued_sentences = seq_idx
+            elif tail:
+                cumulative_res = active_engine.evaluate_stream_sentence("".join(raw_chunks))
+                if cumulative_res.blocked:
+                    await _finalize_blocked_after_stream_close(cumulative_res.text)
+                    return
                 gate_res = active_engine.evaluate_stream_sentence(tail)
                 if gate_res.blocked:
-                    security_blocked_fallback = gate_res.text
-                elif gate_res.text.strip() and _still_valid():
+                    await _finalize_blocked_after_stream_close(gate_res.text)
+                    return
+                if gate_res.text.strip() and _still_valid():
                     await sentence_queue.put((gen_id, seq_idx, gate_res.text))
                     if seq_idx == 0:
                         first_sentence_queued = True
@@ -2172,7 +2246,7 @@ async def _speak_tts_stream(
                     latency_metrics.queued_sentences = seq_idx
 
             full_raw = "".join(raw_chunks)
-            if full_raw.strip() and _still_valid():
+            if full_raw.strip() and _still_valid() and security_blocked_fallback is None:
                 generated_turn = await active_engine.finalize_streamed_turn(
                     prepared,
                     full_raw,
@@ -2547,6 +2621,7 @@ async def _speak_tts_stream(
                             should_continue=lambda gid=gen_id: (
                                 active_state.is_generation_current(gid)
                                 and not active_engine.wrong_person_detected()
+                                and security_blocked_fallback is None
                                 and not (
                                     barge_in_controller is not None
                                     and barge_in_controller.is_interruption_pending
@@ -2651,7 +2726,7 @@ async def _speak_tts_stream(
         get_bc = getattr(tts, "get_cached_backchannel", None)
         if not callable(get_bc) or speaker is None:
             return
-        await asyncio.sleep(2.5)
+        await asyncio.sleep(max(0.0, float(backchannel_delay_seconds)))
         if (
             first_sentence_queued
             or not sentence_queue.empty()
@@ -2809,6 +2884,7 @@ async def _llm_tts_worker(
     opening_greeting: str | None = None,
     fallback_opening_greeting: str | None = None,
     proactive_opening: bool | None = None,
+    backchannel_delay_seconds: float = 1.35,
     call_metrics: list[TurnLatencyMetrics] | None = None,
     call_tts_totals: dict[str, int] | None = None,
     call_extra_usage: dict[str, int] | None = None,
@@ -3331,6 +3407,7 @@ async def _llm_tts_worker(
                         language_code=prepared.active_language,
                         barge_in_controller=barge_in_controller,
                         tts_totals=tts_totals_acc,
+                        backchannel_delay_seconds=backchannel_delay_seconds,
                     )
                 except (LLMError, GeminiLLMError) as exc:
                     if (
@@ -4281,6 +4358,10 @@ async def run_realtime_stt(
             extra_worker_kwargs["call_tts_totals"] = call_tts_totals
         if has_varkw or "call_extra_usage" in worker_params:
             extra_worker_kwargs["call_extra_usage"] = call_extra_usage
+        if has_varkw or "backchannel_delay_seconds" in worker_params:
+            extra_worker_kwargs["backchannel_delay_seconds"] = float(
+                getattr(settings, "streaming_backchannel_delay_seconds", 1.35)
+            )
         if has_varkw or "silence_timeout_seconds" in worker_params:
             effective_silence = getattr(settings, "agent_silence_timeout_seconds", None)
             if effective_silence is None:
