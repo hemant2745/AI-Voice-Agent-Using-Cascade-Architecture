@@ -212,6 +212,7 @@ class Settings:
     fallback_llm_timeout_seconds: float = DEFAULT_FALLBACK_LLM_TIMEOUT_SECONDS
     fallback_llm_retry_limit: int = DEFAULT_FALLBACK_LLM_RETRY_LIMIT
     fallback_llm_api_key: str = field(default="", repr=False)
+    fallback_llm_base_url: str = ""
     log_dir: Path = DEFAULT_LOG_DIR
 
     def missing_api_keys(self) -> list[str]:
@@ -522,9 +523,19 @@ def load_settings(
             f"Invalid FALLBACK_LLM_RETRY_LIMIT '{fallback_llm_retry_limit}'. Must be >= 0."
         )
     fallback_llm_api_key = _read_env_str("FALLBACK_LLM_API_KEY")
+    fallback_llm_base_url = _read_env_str("FALLBACK_LLM_BASE_URL")
     if fallback_llm_enabled and (not fallback_llm_provider or not fallback_llm_model):
         raise ConfigurationError(
             "FALLBACK_LLM_ENABLED is true, but FALLBACK_LLM_PROVIDER and FALLBACK_LLM_MODEL must be configured."
+        )
+    if (
+        fallback_llm_enabled
+        and fallback_llm_provider == "gemini"
+        and fallback_llm_model.strip().lower() == "gemini-2.5-flash"
+    ):
+        raise ConfigurationError(
+            "FALLBACK_LLM_MODEL='gemini-2.5-flash' is disallowed because it routes to "
+            "gemini-3.5-flash-lite; configure an independent fallback model."
         )
 
     from engine.prompt_loader import load_agent_prompt
@@ -654,5 +665,6 @@ def load_settings(
         fallback_llm_timeout_seconds=fallback_llm_timeout_seconds,
         fallback_llm_retry_limit=fallback_llm_retry_limit,
         fallback_llm_api_key=fallback_llm_api_key,
+        fallback_llm_base_url=fallback_llm_base_url,
         log_dir=DEFAULT_LOG_DIR,
     )

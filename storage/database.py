@@ -22,6 +22,7 @@ from storage.models import (
     StorageResult,
     TranscriptMessageRecord,
     sanitize_error_message,
+    sanitize_text_for_storage,
     sanitize_workflow_progress,
     utc_now_iso,
 )
@@ -443,6 +444,41 @@ class SQLiteCallStorage:
                 WHERE session_id = ?
                 """,
                 (session_id,),
+            )
+            return StorageResult(
+                ok=cur.rowcount > 0,
+                session_id=session_id,
+                affected_rows=cur.rowcount,
+                error=None if cur.rowcount > 0 else f"Session '{session_id}' not found.",
+            )
+
+        return await self._enqueue_write(_op)
+
+    async def update_conversation_summary(
+        self,
+        session_id: str,
+        conversation_summary: str | None,
+    ) -> StorageResult:
+        """Persist redacted post-call summary text onto `call_sessions.conversation_summary`."""
+        cleaned = (
+            sanitize_text_for_storage(
+                conversation_summary,
+                secrets=self._secrets_to_redact,
+                max_length=2000,
+            ).strip()
+            if conversation_summary
+            else ""
+        )
+        stored_value = cleaned or None
+
+        def _op(conn: sqlite3.Connection) -> StorageResult:
+            cur = conn.execute(
+                """
+                UPDATE call_sessions
+                SET conversation_summary = ?
+                WHERE session_id = ?
+                """,
+                (stored_value, session_id),
             )
             return StorageResult(
                 ok=cur.rowcount > 0,

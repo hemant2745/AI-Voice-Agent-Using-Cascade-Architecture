@@ -290,6 +290,60 @@ def _extract_stream_event(event: Any) -> tuple[str, str | None]:
     return "ignore", None
 
 
+def _extract_usage_dict(obj: Any) -> dict[str, int] | None:
+    """Extract normalized token usage counts from a Gemini Interaction or dict payload."""
+    if obj is None:
+        return None
+    usage = getattr(obj, "usage", None)
+    if usage is None and isinstance(obj, dict):
+        usage = obj.get("usage")
+    if usage is None:
+        return None
+
+    def _get_int(field: str) -> int | None:
+        val = getattr(usage, field, None)
+        if val is None and isinstance(usage, dict):
+            val = usage.get(field)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+        return None
+
+    in_tok = _get_int("total_input_tokens")
+    if in_tok is None:
+        in_tok = _get_int("input_tokens")
+    out_tok = _get_int("total_output_tokens")
+    if out_tok is None:
+        out_tok = _get_int("output_tokens")
+    tot_tok = _get_int("total_tokens")
+    if tot_tok is None and in_tok is not None and out_tok is not None:
+        tot_tok = in_tok + out_tok
+    cached_tok = _get_int("total_cached_tokens")
+    thought_tok = _get_int("total_thought_tokens")
+
+    result: dict[str, int] = {}
+    if in_tok is not None:
+        result["input_tokens"] = in_tok
+    if out_tok is not None:
+        result["output_tokens"] = out_tok
+    if tot_tok is not None:
+        result["total_tokens"] = tot_tok
+    if cached_tok is not None and cached_tok > 0:
+        result["cached_tokens"] = cached_tok
+    if thought_tok is not None and thought_tok > 0:
+        result["thought_tokens"] = thought_tok
+    return result or None
+
+
+def _extract_stream_usage(event: Any) -> dict[str, int] | None:
+    """Extract usage metadata from a Gemini Interactions SSE event when present."""
+    if event is None:
+        return None
+    interaction = getattr(event, "interaction", None)
+    if interaction is None and isinstance(event, dict):
+        interaction = event.get("interaction")
+    return _extract_usage_dict(interaction) or _extract_usage_dict(event)
+
+
 DEFAULT_MAX_503_RETRIES = 2
 DEFAULT_RETRY_BASE_DELAY_SECONDS = 0.4
 DEFAULT_RETRY_JITTER_SECONDS = 0.2
@@ -338,6 +392,12 @@ class GeminiLLM:
         self._history: list[ConversationTurn] = []
         self._request_lock = asyncio.Lock()
         self._thinking_level_override: str | None = None
+        self._last_usage: dict[str, int] | None = None
+
+    @property
+    def last_usage(self) -> dict[str, int] | None:
+        """Token usage metadata captured from the most recent completed request."""
+        return dict(self._last_usage) if self._last_usage is not None else None
 
     @property
     def model(self) -> str:
@@ -394,7 +454,13 @@ class GeminiLLM:
 
     def _trim_history(self) -> None:
         """Enforce bounded history size (`max_history_turns` user+assistant pairs)."""
-        max_entries = self._settings.gemini_max_history_turns * 2
+        limit_turns = self._settings.gemini_max_history_turns
+        meta = getattr(self._settings, "agent_runtime_metadata", None)
+        if isinstance(meta, dict) or (meta is not None and hasattr(meta, "get")):
+            raw_turns = meta.get("max_history_turns")
+            if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) and raw_turns > 0:
+                limit_turns = min(limit_turns, raw_turns)
+        max_entries = limit_turns * 2
         if len(self._history) > max_entries:
             self._history = self._history[-max_entries:]
 
@@ -471,6 +537,7 @@ class GeminiLLM:
         turn_id: int | None = None,
         system_instruction: str | None = None,
         commit_history: bool = True,
+        timeout_seconds: float | None = None,
     ) -> str | None:
         """Send a final user utterance to Gemini Interactions API and return reply text.
 
@@ -488,9 +555,14 @@ class GeminiLLM:
             else self._system_prompt
         )
         turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
-        request_timeout = float(self._settings.gemini_timeout_seconds)
+        request_timeout = float(
+            timeout_seconds
+            if timeout_seconds is not None and timeout_seconds > 0
+            else self._settings.gemini_timeout_seconds
+        )
 
         async with self._request_lock:
+            self._last_usage = None
             input_steps = self.build_input_steps(cleaned_input)
             total_attempts = 1 + self._max_503_retries
             reply_text = ""
@@ -534,6 +606,7 @@ class GeminiLLM:
                             ),
                             timeout=request_timeout + 2.0,
                         )
+                    self._last_usage = _extract_usage_dict(interaction)
                     reply_text = _extract_response_text(interaction)
                     break
                 except Exception as exc:
@@ -612,6 +685,7 @@ class GeminiLLM:
         turn_id: int | None = None,
         system_instruction: str | None = None,
         commit_history: bool = True,
+        timeout_seconds: float | None = None,
     ) -> AsyncIterator[str]:
         """Stream assistant text deltas from Gemini Interactions API (`stream=True`).
 
@@ -631,9 +705,14 @@ class GeminiLLM:
             else self._system_prompt
         )
         turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
-        request_timeout = float(self._settings.gemini_timeout_seconds)
+        request_timeout = float(
+            timeout_seconds
+            if timeout_seconds is not None and timeout_seconds > 0
+            else self._settings.gemini_timeout_seconds
+        )
 
         async with self._request_lock:
+            self._last_usage = None
             input_steps = self.build_input_steps(cleaned_input)
             total_attempts = 1 + self._max_503_retries
             chunks: list[str] = []
@@ -675,6 +754,9 @@ class GeminiLLM:
                     async with asyncio.timeout(request_timeout + 2.0):
                         stream = await aio_client.interactions.create(**stream_kwargs)
                         async for event in stream:
+                            ev_usage = _extract_stream_usage(event)
+                            if ev_usage is not None:
+                                self._last_usage = ev_usage
                             kind, payload = _extract_stream_event(event)
                             if kind == "text" and payload:
                                 yielded_any = True
@@ -773,6 +855,20 @@ class GeminiLLM:
                 len(self._history) // 2,
                 commit_history,
             )
+
+    async def prewarm(self) -> None:
+        """Warm the underlying HTTPS/TLS connection pool to Gemini with zero token cost."""
+        try:
+            api_client = getattr(self._client, "_api_client", None)
+            async_httpx = getattr(api_client, "_async_httpx_client", None)
+            head_fn = getattr(async_httpx, "head", None)
+            if callable(head_fn):
+                await asyncio.wait_for(
+                    head_fn("https://generativelanguage.googleapis.com"),
+                    timeout=3.0,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Ignoring Gemini connection prewarm failure: %s", exc)
 
     async def close(self) -> None:
         """Clear in-memory history and close any underlying SDK transport."""

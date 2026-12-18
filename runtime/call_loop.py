@@ -52,6 +52,7 @@ from llm import (
     LLMError,
     LLMRequest,
     LLMServiceError,
+    build_fallback_llm_provider,
 )
 from runtime._compat import resolve_main_attr
 from runtime.agent_loading import (
@@ -136,6 +137,14 @@ class TurnLatencyMetrics:
     queued_sentences: int = 0
     tts_failures: int = 0
     interrupted: bool = False
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    used_fallback: bool = False
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    tts_chars: int = 0
+    tts_billed_chars: int = 0
 
     @staticmethod
     def _delta_ms(start: float | None, end: float | None) -> float | None:
@@ -244,7 +253,81 @@ class TurnLatencyMetrics:
             "queued_sentences": self.queued_sentences,
             "tts_failures": self.tts_failures,
             "interrupted": self.interrupted,
+            "llm_provider": self.llm_provider,
+            "llm_model": self.llm_model,
+            "used_fallback": self.used_fallback,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "tts_chars": self.tts_chars,
+            "tts_billed_chars": self.tts_billed_chars,
         }
+
+
+def _record_tts_chars(
+    char_count: int,
+    *,
+    cache_hit: bool,
+    latency_metrics: TurnLatencyMetrics | None = None,
+    tts_totals: dict[str, int] | None = None,
+) -> None:
+    """Accumulate synthesized and billed TTS character counts per turn and per call."""
+    if char_count <= 0:
+        return
+    billed = 0 if cache_hit else char_count
+    if latency_metrics is not None:
+        latency_metrics.tts_chars += char_count
+        latency_metrics.tts_billed_chars += billed
+    if tts_totals is not None:
+        tts_totals["tts_chars"] = tts_totals.get("tts_chars", 0) + char_count
+        tts_totals["tts_billed_chars"] = tts_totals.get("tts_billed_chars", 0) + billed
+
+
+def _populate_llm_turn_metrics(
+    turn_metrics: TurnLatencyMetrics,
+    *,
+    gemini: Any,
+    used_forced_reply: bool,
+) -> None:
+    """Populate model, fallback flag, and token counts on `turn_metrics` after a turn."""
+    if used_forced_reply:
+        turn_metrics.llm_provider = "deterministic"
+        turn_metrics.llm_model = "deterministic"
+        turn_metrics.used_fallback = False
+        turn_metrics.input_tokens = 0
+        turn_metrics.output_tokens = 0
+        turn_metrics.total_tokens = 0
+        return
+
+    tele = getattr(gemini, "last_turn_telemetry", None)
+    if isinstance(tele, dict):
+        turn_metrics.llm_provider = tele.get("provider")
+        turn_metrics.llm_model = tele.get("model")
+        turn_metrics.used_fallback = bool(tele.get("used_fallback", False))
+        usage = tele.get("usage")
+    else:
+        primary = getattr(gemini, "primary_provider", None)
+        turn_metrics.llm_provider = getattr(primary, "provider_name", None) or (
+            "gemini" if hasattr(gemini, "model") else None
+        )
+        turn_metrics.llm_model = getattr(primary, "model_name", None) or getattr(
+            gemini, "model", None
+        )
+        turn_metrics.used_fallback = False
+        usage = getattr(gemini, "last_usage", None)
+
+    if isinstance(usage, dict):
+        in_tok = usage.get("input_tokens")
+        out_tok = usage.get("output_tokens")
+        tot_tok = usage.get("total_tokens")
+        if isinstance(in_tok, int):
+            turn_metrics.input_tokens = in_tok
+        if isinstance(out_tok, int):
+            turn_metrics.output_tokens = out_tok
+        if isinstance(tot_tok, int):
+            turn_metrics.total_tokens = tot_tok
+        elif isinstance(in_tok, int) and isinstance(out_tok, int):
+            turn_metrics.total_tokens = in_tok + out_tok
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -1462,6 +1545,7 @@ async def _speak_tts_text(
     latency_metrics: TurnLatencyMetrics | None = None,
     barge_in_controller: SentenceAwareBargeInController | None = None,
     split_sentences: bool | None = None,
+    tts_totals: dict[str, int] | None = None,
 ) -> tuple[bool, bool]:
     """Synthesize and play one reply under active echo guard and generation locks.
 
@@ -1573,6 +1657,8 @@ async def _speak_tts_text(
                     if (pass_lang and accepts_lang)
                     else tts.synthesize_stream(prepared_text, turn_id=turn_id)
                 )
+                sent_emitted = False
+                sent_cache_hit = False
                 async for sub_chunk in chunk_iter:
                     if not active_state.is_generation_current(gen_id) or (
                         sent_idx > 0
@@ -1581,6 +1667,9 @@ async def _speak_tts_text(
                     ):
                         was_interrupted = True
                         return
+                    if not sent_emitted:
+                        sent_emitted = True
+                        sent_cache_hit = bool(getattr(sub_chunk, "cache_hit", False))
                     if latency_metrics is not None and latency_metrics.t_tts_done is None:
                         latency_metrics.t_tts_done = time.perf_counter()
                     if not playback_started:
@@ -1597,6 +1686,13 @@ async def _speak_tts_text(
                         if latency_metrics is not None:
                             latency_metrics.t_play_start = time.perf_counter()
                     yield sub_chunk
+                if sent_emitted:
+                    _record_tts_chars(
+                        len(prepared_text),
+                        cache_hit=sent_cache_hit,
+                        latency_metrics=latency_metrics,
+                        tts_totals=tts_totals,
+                    )
                 t_synth_done = time.perf_counter()
                 if latency_metrics is not None:
                     latency_metrics.tts_synthesis_ms = round(
@@ -1813,6 +1909,12 @@ async def _speak_tts_text(
 
             if tts_result is None:
                 continue
+            _record_tts_chars(
+                int(getattr(tts_result, "chars_synthesized", 0) or len(sentence_text.strip())),
+                cache_hit=bool(getattr(tts_result, "cache_hit", False)),
+                latency_metrics=latency_metrics,
+                tts_totals=tts_totals,
+            )
 
             if not playback_started:
                 display.print_line(f"[{turn_label}] TTS audio generated successfully.")
@@ -1981,6 +2083,7 @@ async def _speak_tts_stream(
     latency_metrics: TurnLatencyMetrics,
     language_code: str | None = None,
     barge_in_controller: SentenceAwareBargeInController | None = None,
+    tts_totals: dict[str, int] | None = None,
 ) -> tuple[Any | None, bool, bool]:
     """Run 3-worker streaming pipeline (LLM+Splitter -> TTS -> Speaker).
 
@@ -2153,6 +2256,7 @@ async def _speak_tts_stream(
                             else tts.synthesize_stream(prepared_sentence, turn_id=turn_id)
                         )
                         emitted_chunk = False
+                        sent_cache_hit = False
                         try:
                             async for sub_chunk in chunk_iter:
                                 if not _still_valid() or (
@@ -2166,6 +2270,13 @@ async def _speak_tts_stream(
                                     continue
                                 if not emitted_chunk:
                                     emitted_chunk = True
+                                    sent_cache_hit = bool(getattr(sub_chunk, "cache_hit", False))
+                                    _record_tts_chars(
+                                        len(prepared_sentence),
+                                        cache_hit=sent_cache_hit,
+                                        latency_metrics=latency_metrics,
+                                        tts_totals=tts_totals,
+                                    )
                                     if seq == 0:
                                         latency_metrics.t_tts_done = time.perf_counter()
                                         display.print_line(f"[{turn_label}] TTS audio generated successfully.")
@@ -2234,6 +2345,12 @@ async def _speak_tts_stream(
                     break
                 if tts_result is None:
                     continue
+                _record_tts_chars(
+                    len(prepared_sentence),
+                    cache_hit=bool(getattr(tts_result, "cache_hit", False)),
+                    latency_metrics=latency_metrics,
+                    tts_totals=tts_totals,
+                )
                 if seq == 0:
                     latency_metrics.t_tts_done = time.perf_counter()
                     display.print_line(f"[{turn_label}] TTS audio generated successfully.")
@@ -2625,6 +2742,7 @@ async def _speak_tts_stream(
             language_code=language_code,
             latency_metrics=latency_metrics,
             barge_in_controller=barge_in_controller,
+            tts_totals=tts_totals,
         )
         return generated_turn, ok_fb, int_fb
 
@@ -2691,6 +2809,9 @@ async def _llm_tts_worker(
     opening_greeting: str | None = None,
     fallback_opening_greeting: str | None = None,
     proactive_opening: bool | None = None,
+    call_metrics: list[TurnLatencyMetrics] | None = None,
+    call_tts_totals: dict[str, int] | None = None,
+    call_extra_usage: dict[str, int] | None = None,
 ) -> None:
     """Process finalized turns in order with generation-ID staleness protection."""
     active_state = state_manager or ConversationStateManager()
@@ -2698,6 +2819,7 @@ async def _llm_tts_worker(
     active_latency_history: deque[TurnLatencyMetrics] = (
         latency_history if latency_history is not None else deque(maxlen=20)
     )
+    tts_totals_acc = call_tts_totals if call_tts_totals is not None else {}
     if active_state.state == ConversationState.IDLE:
         active_state.transition(ConversationState.LISTENING, reason="worker ready")
     identity_redacted = False
@@ -2762,6 +2884,7 @@ async def _llm_tts_worker(
                         active_state=active_state,
                         logger=logger,
                         language_code=active_engine.active_language(),
+                        tts_totals=tts_totals_acc,
                     )
                     active_engine.confirm_opening_played(
                         interrupted=(not opening_ok) or opening_interrupted
@@ -2866,6 +2989,14 @@ async def _llm_tts_worker(
                                 history=(),
                             ),
                         )
+                        if call_extra_usage is not None and opening_resp is not None:
+                            op_meta = getattr(opening_resp, "metadata", None)
+                            op_usage = op_meta.get("usage") if isinstance(op_meta, dict) else None
+                            if isinstance(op_usage, dict):
+                                for tk in ("input_tokens", "output_tokens", "total_tokens"):
+                                    tv = op_usage.get(tk)
+                                    if isinstance(tv, int):
+                                        call_extra_usage[tk] = call_extra_usage.get(tk, 0) + tv
                         raw_opening = getattr(opening_resp, "text", None)
                         if isinstance(raw_opening, str) and raw_opening.strip():
                             gate_res = active_engine.evaluate_output(raw_opening.strip())
@@ -2907,6 +3038,7 @@ async def _llm_tts_worker(
                         logger=logger,
                         language_code=active_engine.active_language(),
                         split_sentences=True,
+                        tts_totals=tts_totals_acc,
                     )
                     if opening_ok and not opening_seeded:
                         active_engine.seed_opening_greeting(opening_text)
@@ -2977,6 +3109,7 @@ async def _llm_tts_worker(
                             active_state=active_state,
                             logger=logger,
                             language_code=active_lang,
+                            tts_totals=tts_totals_acc,
                         )
                         tracker.mark_activity()
                     else:
@@ -3016,6 +3149,7 @@ async def _llm_tts_worker(
                             active_state=active_state,
                             logger=logger,
                             language_code=active_lang,
+                            tts_totals=tts_totals_acc,
                         )
                         stop_event.set()
                         break
@@ -3196,6 +3330,7 @@ async def _llm_tts_worker(
                         latency_metrics=turn_metrics,
                         language_code=prepared.active_language,
                         barge_in_controller=barge_in_controller,
+                        tts_totals=tts_totals_acc,
                     )
                 except (LLMError, GeminiLLMError) as exc:
                     if (
@@ -3226,13 +3361,18 @@ async def _llm_tts_worker(
                             logger=logger,
                             language_code=prepared.active_language,
                             latency_metrics=turn_metrics,
+                            tts_totals=tts_totals_acc,
                         )
                         turn_metrics.interrupted = (not speak_ok) or was_interrupted
+                        turn_metrics.llm_provider = "static_503_fallback"
+                        turn_metrics.llm_model = "static_503_fallback"
                         active_engine.finalize_turn(
                             interrupted=(not speak_ok) or was_interrupted,
                             used_static_503_fallback=True,
                         )
                         active_latency_history.append(turn_metrics)
+                        if call_metrics is not None:
+                            call_metrics.append(turn_metrics)
                         logger.info("%s", json.dumps(turn_metrics.to_log_dict()))
                         if fb_reply:
                             _schedule_storage(
@@ -3274,11 +3414,18 @@ async def _llm_tts_worker(
                     continue
 
                 turn_metrics.interrupted = (not speak_ok) or was_interrupted
+                _populate_llm_turn_metrics(
+                    turn_metrics,
+                    gemini=gemini,
+                    used_forced_reply=used_forced_reply,
+                )
                 active_engine.finalize_turn(
                     interrupted=(not speak_ok) or was_interrupted,
                     used_static_503_fallback=False,
                 )
                 active_latency_history.append(turn_metrics)
+                if call_metrics is not None:
+                    call_metrics.append(turn_metrics)
                 logger.info("%s", json.dumps(turn_metrics.to_log_dict()))
                 if speak_ok and not was_interrupted:
                     tracker.mark_activity(generation_id=gen_id)
@@ -3396,8 +3543,16 @@ async def _llm_tts_worker(
                 language_code=prepared.active_language,
                 latency_metrics=turn_metrics,
                 barge_in_controller=barge_in_controller,
+                tts_totals=tts_totals_acc,
             )
             turn_interrupted = (not speak_ok) or was_interrupted
+            _populate_llm_turn_metrics(
+                turn_metrics,
+                gemini=gemini,
+                used_forced_reply=(
+                    used_forced_reply or bool(generated.used_static_503_fallback)
+                ),
+            )
             await active_engine.commit_deferred_history(
                 interrupted=turn_interrupted,
                 generation_id=gen_id,
@@ -3408,6 +3563,8 @@ async def _llm_tts_worker(
                 used_static_503_fallback=generated.used_static_503_fallback,
             )
             active_latency_history.append(turn_metrics)
+            if call_metrics is not None:
+                call_metrics.append(turn_metrics)
             logger.info("%s", json.dumps(turn_metrics.to_log_dict()))
             if speak_ok and not was_interrupted:
                 tracker.mark_activity(generation_id=gen_id)
@@ -3755,10 +3912,6 @@ async def run_realtime_stt(
         gemini: Any = llm_router
     else:
         try:
-            if settings.fallback_llm_enabled:
-                raise LLMConfigurationError(
-                    "FALLBACK_LLM_ENABLED is true, but no external fallback provider is integrated in Phase 9.1."
-                )
             loaded_prompt = load_agent_prompt(settings.agent_prompt_path)
             gemini_cls = resolve_main_attr("GeminiLLM", GeminiLLM)
             gemini_client = gemini_cls(settings)
@@ -3766,6 +3919,10 @@ async def run_realtime_stt(
                 gemini_client,
                 provider_name=settings.primary_llm_provider,
                 model_name=settings.primary_llm_model,
+            )
+            fallback_provider = build_fallback_llm_provider(
+                settings,
+                system_prompt=loaded_prompt.text,
             )
             meta_map = (
                 settings.agent_runtime_metadata
@@ -3782,12 +3939,16 @@ async def run_realtime_stt(
                 effective_history_turns = min(effective_history_turns, raw_turns_override)
             gemini = FallbackLLMRouter(
                 primary=primary_provider,
-                fallback=None,
-                fallback_enabled=False,
+                fallback=fallback_provider,
+                fallback_enabled=bool(
+                    settings.fallback_llm_enabled and fallback_provider is not None
+                ),
                 system_prompt=loaded_prompt.text,
                 max_history_turns=effective_history_turns,
                 primary_timeout_seconds=settings.primary_llm_timeout_seconds,
                 primary_retry_limit=0,
+                fallback_timeout_seconds=settings.fallback_llm_timeout_seconds,
+                fallback_retry_limit=settings.fallback_llm_retry_limit,
                 is_generation_current=state_manager.is_generation_current,
                 cancel_event=stop_event,
             )
@@ -3844,6 +4005,9 @@ async def run_realtime_stt(
     turn_stt_timestamps: dict[int, float] = {}
     turn_stt_timing_meta: dict[int, dict[str, float | None]] = {}
     latency_history: deque[TurnLatencyMetrics] = deque(maxlen=20)
+    call_metrics: list[TurnLatencyMetrics] = []
+    call_tts_totals: dict[str, int] = {"tts_chars": 0, "tts_billed_chars": 0}
+    call_extra_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
     def _enqueue_final_transcript(turn_id: int, text: str) -> None:
         if stop_event.is_set() or conversation_engine.is_call_closed():
@@ -4095,6 +4259,22 @@ async def run_realtime_stt(
         sensitive_values=tuple(dict.fromkeys(sensitive_log_values)),
     )
     worker_fn = resolve_main_attr("_llm_tts_worker", _llm_tts_worker)
+    extra_worker_kwargs: dict[str, Any] = {}
+    if settings.agent_runtime_metadata:
+        extra_worker_kwargs["runtime_metadata"] = settings.agent_runtime_metadata
+    try:
+        worker_params = inspect.signature(worker_fn).parameters
+        has_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in worker_params.values()
+        )
+        if has_varkw or "call_metrics" in worker_params:
+            extra_worker_kwargs["call_metrics"] = call_metrics
+        if has_varkw or "call_tts_totals" in worker_params:
+            extra_worker_kwargs["call_tts_totals"] = call_tts_totals
+        if has_varkw or "call_extra_usage" in worker_params:
+            extra_worker_kwargs["call_extra_usage"] = call_extra_usage
+    except (TypeError, ValueError):
+        pass
     worker_task = asyncio.create_task(
         worker_fn(
             transcript_queue,
@@ -4124,11 +4304,7 @@ async def run_realtime_stt(
             opening_greeting=rendered_opening or getattr(settings, "agent_opening_greeting", None),
             fallback_opening_greeting=getattr(settings, "agent_fallback_opening_greeting", None),
             proactive_opening=bool(getattr(settings, "agent_proactive_opening", False)),
-            **(
-                {"runtime_metadata": settings.agent_runtime_metadata}
-                if settings.agent_runtime_metadata
-                else {}
-            ),
+            **extra_worker_kwargs,
         ),
         name="gemini-tts-worker",
     )
@@ -4440,6 +4616,74 @@ async def run_realtime_stt(
             logger.warning("Microphone close raised: %s", safe_err)
 
         _print_latency_summary(latency_history)
+        metrics_for_call = call_metrics if call_metrics else list(latency_history)
+        ttft_vals = sorted(
+            m.llm_ttft_ms for m in metrics_for_call if m.llm_ttft_ms is not None
+        )
+        first_audio_vals = sorted(
+            m.first_audio_ms for m in metrics_for_call if m.first_audio_ms is not None
+        )
+        total_turn_vals = sorted(
+            m.total_turn_ms for m in metrics_for_call if m.total_turn_ms is not None
+        )
+        models_used = list(
+            dict.fromkeys(
+                f"{m.llm_provider}:{m.llm_model}"
+                for m in metrics_for_call
+                if m.llm_model and m.llm_provider not in ("deterministic", "static_503_fallback")
+            )
+        )
+        in_tokens = call_extra_usage.get("input_tokens", 0) + sum(
+            m.input_tokens or 0 for m in metrics_for_call
+        )
+        out_tokens = call_extra_usage.get("output_tokens", 0) + sum(
+            m.output_tokens or 0 for m in metrics_for_call
+        )
+        tot_tokens = call_extra_usage.get("total_tokens", 0) + sum(
+            m.total_tokens or 0 for m in metrics_for_call
+        )
+        if tot_tokens == 0 and (in_tokens > 0 or out_tokens > 0):
+            tot_tokens = in_tokens + out_tokens
+        tts_chars_total = max(
+            call_tts_totals.get("tts_chars", 0),
+            sum(m.tts_chars for m in metrics_for_call),
+        )
+        tts_billed_total = max(
+            call_tts_totals.get("tts_billed_chars", 0),
+            sum(m.tts_billed_chars for m in metrics_for_call),
+        )
+        call_telemetry = {
+            "event": "call_telemetry",
+            "session_id": session_id,
+            "agent_id": getattr(settings, "agent_id", "general"),
+            "outcome": summary_outcome_val,
+            "duration_seconds": round(duration_s, 3),
+            "turns": len(metrics_for_call),
+            "primary_llm_provider": getattr(settings, "primary_llm_provider", "gemini"),
+            "primary_llm_model": getattr(settings, "primary_llm_model", settings.gemini_model),
+            "llm_models_used": models_used,
+            "fallback_turns": sum(1 for m in metrics_for_call if m.used_fallback),
+            "input_tokens": in_tokens,
+            "output_tokens": out_tokens,
+            "total_tokens": tot_tokens,
+            "tts_chars": tts_chars_total,
+            "tts_billed_chars": tts_billed_total,
+            "llm_ttft_p50_ms": round(_percentile(ttft_vals, 50.0), 2) if ttft_vals else None,
+            "llm_ttft_p95_ms": round(_percentile(ttft_vals, 95.0), 2) if ttft_vals else None,
+            "first_audio_p50_ms": (
+                round(_percentile(first_audio_vals, 50.0), 2) if first_audio_vals else None
+            ),
+            "first_audio_p95_ms": (
+                round(_percentile(first_audio_vals, 95.0), 2) if first_audio_vals else None
+            ),
+            "total_turn_p50_ms": (
+                round(_percentile(total_turn_vals, 50.0), 2) if total_turn_vals else None
+            ),
+            "total_turn_p95_ms": (
+                round(_percentile(total_turn_vals, 95.0), 2) if total_turn_vals else None
+            ),
+        }
+        logger.info("%s", json.dumps(call_telemetry))
         logger.info(
             "Call ended (session_id=%s, outcome=%s, sqlite_finalized=%s, summary_exported=%s, cleanup_errors=%d, reason=%s).",
             session_id,

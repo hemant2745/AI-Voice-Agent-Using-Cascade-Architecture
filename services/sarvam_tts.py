@@ -9,9 +9,11 @@ import io
 import logging
 import re
 import time
+import unicodedata
 import wave
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -72,17 +74,739 @@ class TTSResult:
     language_code: str
     duration_seconds: float
     request_id: str | None = None
+    chars_synthesized: int = 0
+    cache_hit: bool = False
+
+
+_INDIC_SCRIPT_BLOCKS: tuple[tuple[str, int, int], ...] = (
+    ("bn-IN", 0x0980, 0x09FF),
+    ("pa-IN", 0x0A00, 0x0A7F),
+    ("gu-IN", 0x0A80, 0x0AFF),
+    ("od-IN", 0x0B00, 0x0B7F),
+    ("ta-IN", 0x0B80, 0x0BFF),
+    ("te-IN", 0x0C00, 0x0C7F),
+    ("kn-IN", 0x0C80, 0x0CFF),
+    ("ml-IN", 0x0D00, 0x0D7F),
+)
+_NON_HINDI_INDIC_LANGUAGES: frozenset[str] = frozenset(
+    lang for lang, _start, _end in _INDIC_SCRIPT_BLOCKS
+)
+_SPECIAL_INDIC_TO_DEVANAGARI_MAP: dict[int, str] = {
+    0x09CE: "त्",  # Bengali Khanda Ta
+    0x09F0: "र",   # Bengali/Assamese Ra with middle diagonal
+    0x09F1: "व",   # Bengali/Assamese Ra with lower diagonal
+    0x0A70: "ं",   # Gurmukhi Tippi
+    0x0A71: "",    # Gurmukhi Addak
+    0x0A72: "इ",   # Gurmukhi Iri
+    0x0A73: "उ",   # Gurmukhi Ura
+    0x0AD0: "ॐ",   # Gujarati Om
+    0x0AF1: "₹",   # Gujarati Rupee sign
+}
+
+# Unambiguous romanized Hindi words that do not collide with ordinary English words.
+_UNAMBIGUOUS_ROMANIZED_HINDI_MAP: dict[str, str] = {
+    "aaj": "आज",
+    "aakhiri": "आख़िरी",
+    "aaoge": "आओगे",
+    "aaogi": "आओगी",
+    "aap": "आप",
+    "aapka": "आपका",
+    "aapke": "आपके",
+    "aapki": "आपकी",
+    "aapko": "आपको",
+    "aapne": "आपने",
+    "aapse": "आपसे",
+    "aasan": "आसान",
+    "aasaan": "आसान",
+    "aaya": "आया",
+    "aaye": "आये",
+    "aayega": "आएगा",
+    "aayegi": "आएगी",
+    "aayenge": "आएंगे",
+    "aayi": "आयी",
+    "aage": "आगे",
+    "abhi": "अभी",
+    "accha": "अच्छा",
+    "acche": "अच्छे",
+    "acchi": "अच्छी",
+    "acha": "अच्छा",
+    "achchha": "अच्छा",
+    "achchhi": "अच्छी",
+    "achha": "अच्छा",
+    "achhe": "अच्छे",
+    "achchi": "अच्छी",
+    "agar": "अगर",
+    "aise": "ऐसे",
+    "aisi": "ऐसी",
+    "alawa": "अलावा",
+    "apna": "अपना",
+    "apne": "अपने",
+    "apni": "अपनी",
+    "apno": "अपनों",
+    "apnon": "अपनों",
+    "aur": "और",
+    "baad": "बाद",
+    "baare": "बारे",
+    "baat": "बात",
+    "baatein": "बातें",
+    "badhe": "बढ़े",
+    "badhega": "बढ़ेगा",
+    "badhegi": "बढ़ेगी",
+    "badhiya": "बढ़िया",
+    "badiya": "बढ़िया",
+    "badlaav": "बदलाव",
+    "badlav": "बदलाव",
+    "bahut": "बहुत",
+    "banta": "बनता",
+    "bante": "बनते",
+    "banti": "बनती",
+    "bata": "बता",
+    "bataiye": "बताइए",
+    "batana": "बताना",
+    "batao": "बताओ",
+    "bataya": "बताया",
+    "bataye": "बताएँ",
+    "batayega": "बताएगा",
+    "batayegi": "बताएगी",
+    "batayein": "बताएँ",
+    "batayenge": "बताएंगे",
+    "beech": "बीच",
+    "behtar": "बेहतर",
+    "behtareen": "बेहतरीन",
+    "bharosa": "भरोसा",
+    "bhavishya": "भविष्य",
+    "bhej": "भेज",
+    "bheja": "भेजा",
+    "bheje": "भेजे",
+    "bhejenge": "भेजेंगे",
+    "bheji": "भेजी",
+    "bhi": "भी",
+    "bilkul": "बिल्कुल",
+    "bina": "बिना",
+    "bol": "बोल",
+    "boliye": "बोलिए",
+    "bolo": "बोलो",
+    "chahenge": "चाहेंगे",
+    "chahie": "चाहिए",
+    "chahiye": "चाहिए",
+    "chahta": "चाहता",
+    "chahte": "चाहते",
+    "chahti": "चाहती",
+    "chaliye": "चलिए",
+    "chalta": "चलता",
+    "chalte": "चलते",
+    "chalti": "चलती",
+    "chhota": "छोटा",
+    "chhote": "छोटे",
+    "chinta": "चिंता",
+    "chota": "छोटा",
+    "chote": "छोटे",
+    "dekhiye": "देखिए",
+    "dekho": "देखो",
+    "dena": "देना",
+    "denge": "देंगे",
+    "dhanyavaad": "धन्यवाद",
+    "dhanyawad": "धन्यवाद",
+    "dhyan": "ध्यान",
+    "dhyaan": "ध्यान",
+    "disha": "दिशा",
+    "dijiye": "दीजिए",
+    "diya": "दिया",
+    "diye": "दिए",
+    "doonga": "दूँगा",
+    "doongi": "दूँगी",
+    "doosra": "दूसरा",
+    "dunga": "दूँगा",
+    "dungi": "दूँगी",
+    "dusra": "दूसरा",
+    "dwara": "द्वारा",
+    "ekdam": "एकदम",
+    "ekdum": "एकदम",
+    "faayda": "फ़ायदा",
+    "faayde": "फ़ायदे",
+    "fayda": "फ़ायदा",
+    "fayde": "फ़ायदे",
+    "galat": "ग़लत",
+    "gaya": "गया",
+    "gaye": "गये",
+    "gayi": "गयी",
+    "haan": "हाँ",
+    "haanji": "हाँ जी",
+    "hai": "है",
+    "hain": "हैं",
+    "hamesha": "हमेशा",
+    "hamara": "हमारा",
+    "hamare": "हमारे",
+    "hamari": "हमारी",
+    "han": "हाँ",
+    "hanji": "हाँ जी",
+    "hisab": "हिसाब",
+    "hisaab": "हिसाब",
+    "hoga": "होगा",
+    "hogi": "होगी",
+    "honge": "होंगे",
+    "hoon": "हूँ",
+    "hoonga": "हूँगा",
+    "hota": "होता",
+    "hote": "होते",
+    "hoti": "होती",
+    "hua": "हुआ",
+    "hue": "हुए",
+    "hui": "हुई",
+    "hum": "हम",
+    "humara": "हमारा",
+    "humare": "हमारे",
+    "humari": "हमारी",
+    "hume": "हमें",
+    "humein": "हमें",
+    "humko": "हमको",
+    "humse": "हमसे",
+    "hun": "हूँ",
+    "hunga": "हूँगा",
+    "hungi": "हूँगी",
+    "ilaawa": "इलावा",
+    "inse": "इनसे",
+    "isiliye": "इसीलिए",
+    "iska": "इसका",
+    "iske": "इसके",
+    "iski": "इसकी",
+    "isko": "इसको",
+    "isliye": "इसलिए",
+    "isme": "इसमें",
+    "ismein": "इसमें",
+    "isse": "इससे",
+    "itna": "इतना",
+    "itne": "इतने",
+    "itni": "इतनी",
+    "jaankari": "जानकारी",
+    "jaayega": "जाएगा",
+    "jab": "जब",
+    "jahaan": "जहाँ",
+    "jahan": "जहाँ",
+    "jaisa": "जैसा",
+    "jaise": "जैसे",
+    "jaisi": "जैसी",
+    "jaldi": "जल्दी",
+    "jankari": "जानकारी",
+    "jaoge": "जाओगे",
+    "jaogi": "जाओगी",
+    "jawaab": "जवाब",
+    "jawab": "जवाब",
+    "jayega": "जाएगा",
+    "jayegi": "जाएगी",
+    "jayenge": "जाएंगे",
+    "ji": "जी",
+    "jinhone": "जिन्होंने",
+    "jinka": "जिनका",
+    "jinke": "जिनके",
+    "jinki": "जिनकी",
+    "jinko": "जिनको",
+    "jinse": "जिनसे",
+    "jiska": "जिसका",
+    "jiske": "जिसके",
+    "jiski": "जिसकी",
+    "jisme": "जिसमें",
+    "jisse": "जिससे",
+    "jyada": "ज़्यादा",
+    "jyadatar": "ज़्यादातर",
+    "kaafi": "काफ़ी",
+    "kab": "कब",
+    "kabhi": "कभी",
+    "kafi": "काफ़ी",
+    "kahaan": "कहाँ",
+    "kahan": "कहाँ",
+    "kaisa": "कैसा",
+    "kaise": "कैसे",
+    "kaisi": "कैसी",
+    "kal": "कल",
+    "kam": "कम",
+    "karega": "करेगा",
+    "karegi": "करेगी",
+    "karen": "करें",
+    "karein": "करें",
+    "karenge": "करेंगे",
+    "karke": "करके",
+    "karna": "करना",
+    "karne": "करने",
+    "karni": "करनी",
+    "karo": "करो",
+    "karoge": "करोगे",
+    "karogi": "करोगी",
+    "karta": "करता",
+    "karte": "करते",
+    "karti": "करती",
+    "karunga": "करूँगा",
+    "karungi": "करूँगी",
+    "karva": "करवा",
+    "karwa": "करवा",
+    "kaun": "कौन",
+    "kijiye": "कीजिए",
+    "kisi": "किसी",
+    "kiska": "किसका",
+    "kiske": "किसके",
+    "kiski": "किसकी",
+    "kisne": "किसने",
+    "kitna": "कितना",
+    "kitne": "कितने",
+    "kitni": "कितनी",
+    "koi": "कोई",
+    "kripya": "कृपया",
+    "krpya": "कृपया",
+    "kshama": "क्षमा",
+    "kuch": "कुछ",
+    "kuchh": "कुछ",
+    "kya": "क्या",
+    "kyon": "क्यों",
+    "kyonki": "क्योंकि",
+    "kyun": "क्यों",
+    "kyunki": "क्योंकि",
+    "lagta": "लगता",
+    "lagte": "लगते",
+    "lagti": "लगती",
+    "lekin": "लेकिन",
+    "lena": "लेना",
+    "lenge": "लेंगे",
+    "lijiye": "लीजिए",
+    "liya": "लिया",
+    "liye": "लिए",
+    "logon": "लोगों",
+    "loonga": "लूँगा",
+    "loongi": "लूँगी",
+    "lunga": "लूँगा",
+    "lungi": "लूँगी",
+    "maaf": "माफ़",
+    "madad": "मदद",
+    "magar": "मगर",
+    "mahina": "महीना",
+    "mahine": "महीने",
+    "mauka": "मौक़ा",
+    "mein": "में",
+    "mera": "मेरा",
+    "mere": "मेरे",
+    "meri": "मेरी",
+    "mila": "मिला",
+    "milega": "मिलेगा",
+    "milegi": "मिलेगी",
+    "milenge": "मिलेंगे",
+    "mili": "मिली",
+    "milta": "मिलता",
+    "milte": "मिलते",
+    "milti": "मिलती",
+    "mujhe": "मुझे",
+    "mujhko": "मुझको",
+    "mujhse": "मुझसे",
+    "mushkil": "मुश्किल",
+    "naam": "नाम",
+    "naheen": "नहीं",
+    "nahi": "नहीं",
+    "nahin": "नहीं",
+    "namaskar": "नमस्कार",
+    "namaste": "नमस्ते",
+    "naukri": "नौकरी",
+    "paas": "पास",
+    "padhai": "पढ़ाई",
+    "pahle": "पहले",
+    "paoge": "पाओगे",
+    "paogi": "पाओगी",
+    "pareshan": "परेशान",
+    "pareshani": "परेशानी",
+    "parso": "परसों",
+    "pata": "पता",
+    "payega": "पाएगा",
+    "payegi": "पाएगी",
+    "payenge": "पाएंगे",
+    "peeche": "पीछे",
+    "pehla": "पहला",
+    "pehle": "पहले",
+    "phir": "फिर",
+    "phirse": "फिर से",
+    "phla": "पहला",
+    "pooch": "पूछ",
+    "poochh": "पूछ",
+    "poochha": "पूछा",
+    "poochhiye": "पूछिए",
+    "poochhna": "पूछना",
+    "poochiye": "पूछिए",
+    "poochna": "पूछना",
+    "poocho": "पूछो",
+    "poora": "पूरा",
+    "poore": "पूरे",
+    "poori": "पूरी",
+    "puch": "पूछ",
+    "puchhiye": "पूछिए",
+    "puchhungi": "पूछूँगी",
+    "puchiye": "पूछिए",
+    "puchungi": "पूछूँगी",
+    "pura": "पूरा",
+    "puri": "पूरी",
+    "raasta": "रास्ता",
+    "raha": "रहा",
+    "rahe": "रहे",
+    "rahega": "रहेगा",
+    "rahegi": "रहेगी",
+    "rahenge": "रहेंगे",
+    "rahi": "रही",
+    "raho": "रहो",
+    "rahoge": "रहोगे",
+    "rahogi": "रहोगी",
+    "rahunga": "रहूँगा",
+    "rahungi": "रहूँगी",
+    "rakha": "रखा",
+    "rakhna": "रखना",
+    "saal": "साल",
+    "saamne": "सामने",
+    "saath": "साथ",
+    "sab": "सब",
+    "sabhi": "सभी",
+    "sabka": "सबका",
+    "sabke": "सबके",
+    "sabki": "सबकी",
+    "sabko": "सबको",
+    "sabse": "सबसे",
+    "safalta": "सफलता",
+    "sahi": "सही",
+    "sakega": "सकेगा",
+    "sakegi": "सकेगी",
+    "sakenge": "सकेंगे",
+    "sakoge": "सकोगे",
+    "sakogi": "सकोगी",
+    "sakta": "सकता",
+    "sakte": "सकते",
+    "sakti": "सकती",
+    "salah": "सलाह",
+    "samajh": "समझ",
+    "samay": "समय",
+    "samjha": "समझा",
+    "samjhao": "समझाओ",
+    "samjhaye": "समझाएँ",
+    "samjhayenge": "समझाएंगे",
+    "samjhe": "समझे",
+    "samjhi": "समझी",
+    "samjhiye": "समझिए",
+    "samjho": "समझो",
+    "samne": "सामने",
+    "sath": "साथ",
+    "sawaal": "सवाल",
+    "sawal": "सवाल",
+    "shaandaar": "शानदार",
+    "shandar": "शानदार",
+    "shayad": "शायद",
+    "shubh": "शुभ",
+    "shukriya": "शुक्रिया",
+    "shuru": "शुरू",
+    "shuruat": "शुरुआत",
+    "sirf": "सिर्फ",
+    "soch": "सोच",
+    "socha": "सोचा",
+    "sochte": "सोचते",
+    "sujhaav": "सुझाव",
+    "sujhav": "सुझाव",
+    "suniye": "सुनिए",
+    "suno": "सुनो",
+    "suvidha": "सुविधा",
+    "taaki": "ताकि",
+    "tab": "तब",
+    "taki": "ताकि",
+    "teesra": "तीसरा",
+    "tha": "था",
+    "thee": "थी",
+    "theek": "ठीक",
+    "thi": "थी",
+    "thik": "ठीक",
+    "thoda": "थोड़ा",
+    "thode": "थोड़े",
+    "thodi": "थोड़ी",
+    "tisra": "तीसरा",
+    "toh": "तो",
+    "tujhe": "तुझे",
+    "tum": "तुम",
+    "tumhara": "तुम्हारा",
+    "tumhare": "तुम्हारे",
+    "tumhari": "तुम्हारी",
+    "tumhe": "तुम्हें",
+    "tumhein": "तुम्हें",
+    "tumko": "तुमको",
+    "tumse": "तुमसे",
+    "turant": "तुरंत",
+    "umeed": "उम्मीद",
+    "ummeed": "उम्मीद",
+    "unhe": "उन्हें",
+    "unhein": "उन्हें",
+    "unka": "उनका",
+    "unke": "उनके",
+    "unki": "उनकी",
+    "unko": "उनको",
+    "unse": "उनसे",
+    "uska": "उसका",
+    "uske": "उसके",
+    "uski": "उसकी",
+    "usko": "उसको",
+    "usme": "उसमें",
+    "usmein": "उसमें",
+    "utna": "उतना",
+    "utne": "उतने",
+    "utni": "उतनी",
+    "wah": "वह",
+    "wahaan": "वहाँ",
+    "wahan": "वहाँ",
+    "waisa": "वैसा",
+    "waise": "वैसे",
+    "waisi": "वैसी",
+    "wala": "वाला",
+    "wale": "वाले",
+    "wali": "वाली",
+    "waqt": "वक़्त",
+    "woh": "वह",
+    "yah": "यह",
+    "yahaan": "यहाँ",
+    "yahan": "यहाँ",
+    "yeh": "यह",
+    "zaroor": "ज़रूर",
+    "zaroorat": "ज़रूरत",
+    "zaroori": "ज़रूरी",
+    "zarur": "ज़रूर",
+    "zarurat": "ज़रूरत",
+    "zaruri": "ज़रूरी",
+    "zindagi": "ज़िंदगी",
+    "zyada": "ज़्यादा",
+    "zyadatar": "ज़्यादातर",
+}
+
+# Contextual particles converted only when Hindi context is already confirmed in the text.
+_CONTEXTUAL_ROMANIZED_HINDI_MAP: dict[str, str] = {
+    "ho": "हो",
+    "jo": "जो",
+    "jude": "जुड़े",
+    "ka": "का",
+    "kai": "कई",
+    "kar": "कर",
+    "ke": "के",
+    "ki": "की",
+    "ko": "को",
+    "na": "ना",
+    "ne": "ने",
+    "par": "पर",
+    "pe": "पे",
+    "sake": "सके",
+    "se": "से",
+    "ya": "या",
+    "ye": "ये",
+}
+
+_LATIN_TOKEN_RE = re.compile(r"\b[A-Za-z]+\b")
+_CONTEXTUAL_MAIN_PRONOUN_RE = re.compile(
+    r"\b([Mm]ain)(?=\s+(?:toh|bhi|abhi|baat|samajh|check|bata|kar|bol|hoon|hun|aapko|aapka|aapki|aapke|aapse|तो|भी|अभी|बात|समझ|बता|कर|बोल|हूँ|आपको|आपका|आपकी|आपके|आपसे)\b)"
+)
+_DEVANAGARI_GLUED_SUFFIX_RE = re.compile(
+    r"(?<=[\u0900-\u097f])(iye|ye)(?=\b)", flags=re.IGNORECASE
+)
+
+
+def _has_devanagari(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for ch in text)
+
+
+def _detect_non_devanagari_indic_language(text: str) -> str | None:
+    """Return the first non-Devanagari Indic script BCP-47 tag present in `text`, if any."""
+    for ch in text:
+        cp = ord(ch)
+        for lang, start, end in _INDIC_SCRIPT_BLOCKS:
+            if start <= cp <= end:
+                return lang
+    return None
+
+
+def _transliterate_non_devanagari_indic_to_devanagari(text: str) -> str:
+    """Transliterate unexpected Indic script codepoints into Devanagari equivalents."""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if cp in _SPECIAL_INDIC_TO_DEVANAGARI_MAP:
+            out.append(_SPECIAL_INDIC_TO_DEVANAGARI_MAP[cp])
+            continue
+        mapped_char = ch
+        for _lang, start, end in _INDIC_SCRIPT_BLOCKS:
+            if start <= cp <= end:
+                offset = cp - start
+                if offset <= 0x6F:
+                    candidate = chr(0x0900 + offset)
+                    if unicodedata.category(candidate) != "Cn":
+                        mapped_char = candidate
+                break
+        out.append(mapped_char)
+    normalized = "".join(out)
+    return _DEVANAGARI_GLUED_SUFFIX_RE.sub(
+        lambda m: "इए" if m.group(1).lower() == "iye" else "ये",
+        normalized,
+    )
+
+
+def _has_romanized_hindi_cue(text: str) -> bool:
+    """Return True when `text` contains unambiguous romanized Hindi tokens or pronoun phrases."""
+    if _CONTEXTUAL_MAIN_PRONOUN_RE.search(text):
+        return True
+    for match in _LATIN_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok.isupper() and len(tok) <= 3:
+            continue
+        if tok.lower() in _UNAMBIGUOUS_ROMANIZED_HINDI_MAP:
+            return True
+    return False
+
+
+def _convert_romanized_hindi_to_devanagari(text: str) -> tuple[str, bool]:
+    """Convert common romanized Hindi words to Devanagari without altering English."""
+    has_hindi_cue = _has_devanagari(text) or _has_romanized_hindi_cue(text)
+    if not has_hindi_cue:
+        return text, False
+
+    changed = False
+
+    def _replace_unambiguous(match: re.Match[str]) -> str:
+        nonlocal changed
+        tok = match.group(0)
+        if tok.isupper() and len(tok) <= 3:
+            return tok
+        replacement = _UNAMBIGUOUS_ROMANIZED_HINDI_MAP.get(tok.lower())
+        if replacement is None:
+            return tok
+        changed = True
+        return replacement
+
+    converted = _LATIN_TOKEN_RE.sub(_replace_unambiguous, text)
+
+    def _replace_contextual_main(match: re.Match[str]) -> str:
+        nonlocal changed
+        changed = True
+        return "मैं"
+
+    converted = _CONTEXTUAL_MAIN_PRONOUN_RE.sub(_replace_contextual_main, converted)
+
+    def _replace_contextual(match: re.Match[str]) -> str:
+        nonlocal changed
+        tok = match.group(0)
+        if tok.isupper():
+            return tok
+        replacement = _CONTEXTUAL_ROMANIZED_HINDI_MAP.get(tok.lower())
+        if replacement is None:
+            return tok
+        changed = True
+        return replacement
+
+    converted = _LATIN_TOKEN_RE.sub(_replace_contextual, converted)
+    return converted, changed
+
+
+_URDU_SLIP_TO_DEVANAGARI_MAP: dict[str, str] = {
+    "بہت": "बहुत",
+    "جی": "जी",
+    "ہاں": "हाँ",
+    "نہیں": "नहीं",
+    "کیا": "क्या",
+    "اور": "और",
+    "ہے": "है",
+    "ہیں": "हैं",
+    "میں": "में",
+    "آپ": "आप",
+    "بڑھیا": "बढ़िया",
+    "اچھا": "अच्छा",
+    "ٹھیک": "ठीक",
+}
+_ARABIC_WORD_RE = re.compile(r"[\u0600-\u06FF]+")
+
+
+def _normalize_urdu_slips_in_hindi(text: str) -> str:
+    """Replace stray Perso-Arabic script Hindi words (e.g. 'بہت') with Devanagari equivalents."""
+    if not _ARABIC_WORD_RE.search(text):
+        return text
+    return _ARABIC_WORD_RE.sub(
+        lambda m: _URDU_SLIP_TO_DEVANAGARI_MAP.get(m.group(0), m.group(0)),
+        text,
+    )
+
+
+_ONE_TO_ONE_RATIO_RE = re.compile(r"(?<![0-9:])(?:1\s*:\s*1|1-on-1)(?![0-9:])", flags=re.IGNORECASE)
+_BTECH_DOT_RE = re.compile(r"\b([BM])\.\s*Tech\b", flags=re.IGNORECASE)
+_GLUED_DASH_RE = re.compile(r"(?<=[A-Za-z\u0900-\u0d7f])[—–]+(?=[A-Za-z\u0900-\u0d7f])")
+_SARA_NAME_RE = re.compile(r"\bSara\b")
+
+
+def _normalize_pronunciation_tokens(text: str) -> str:
+    """Normalize punctuation and degree tokens for accurate Hindi and English TTS."""
+    normalized = unicodedata.normalize("NFC", text.strip())
+    normalized = _ONE_TO_ONE_RATIO_RE.sub("one-to-one", normalized)
+    normalized = _GLUED_DASH_RE.sub(", ", normalized)
+    normalized = _BTECH_DOT_RE.sub(lambda m: f"{m.group(1).upper()} Tech", normalized)
+    return expand_weekday_abbreviations_for_tts(normalized)
+
+
+def prepare_tts_text_and_language(
+    text: str,
+    *,
+    language_mode: str = "auto",
+    language_code: str | None = None,
+) -> tuple[str, str]:
+    """Normalize TTS text (romanized Hindi & unexpected Indic script) and select BCP-47 lang."""
+    expanded = _normalize_pronunciation_tokens(text)
+    cleaned_mode = language_mode.strip()
+    explicit_mode = (
+        cleaned_mode if cleaned_mode and cleaned_mode.lower() != "auto" else None
+    )
+    cleaned_code = language_code.strip() if isinstance(language_code, str) else ""
+    explicit_lang = (
+        cleaned_code if cleaned_code and cleaned_code.lower() != "auto" else None
+    )
+
+    if not expanded:
+        return "", explicit_lang or explicit_mode or "en-IN"
+
+    # Respect deliberate non-Hindi Indic language settings/replies untouched.
+    if explicit_mode in _NON_HINDI_INDIC_LANGUAGES or explicit_lang in _NON_HINDI_INDIC_LANGUAGES:
+        return expanded, explicit_lang or explicit_mode or "en-IN"
+
+    has_devanagari = _has_devanagari(expanded)
+    other_indic_lang = _detect_non_devanagari_indic_language(expanded)
+    has_roman_hindi = _has_romanized_hindi_cue(expanded)
+    in_hindi_context = (
+        explicit_lang == "hi-IN"
+        or explicit_mode == "hi-IN"
+        or has_devanagari
+        or has_roman_hindi
+    )
+
+    normalized = expanded
+    if in_hindi_context:
+        normalized = _normalize_urdu_slips_in_hindi(normalized)
+        normalized = _SARA_NAME_RE.sub("सारा", normalized)
+        has_devanagari = _has_devanagari(normalized)
+    if other_indic_lang is not None and in_hindi_context:
+        normalized = _transliterate_non_devanagari_indic_to_devanagari(normalized)
+        has_devanagari = True
+
+    if explicit_mode in (None, "hi-IN") and (has_devanagari or has_roman_hindi):
+        normalized, _ = _convert_romanized_hindi_to_devanagari(normalized)
+
+    final_has_devanagari = _has_devanagari(normalized)
+    if explicit_mode is not None:
+        return normalized, explicit_mode
+    if explicit_lang is not None:
+        if explicit_lang == "en-IN" and final_has_devanagari:
+            return normalized, "hi-IN"
+        if explicit_lang == "en-IN" and other_indic_lang is not None and not in_hindi_context:
+            return normalized, other_indic_lang
+        return normalized, explicit_lang
+
+    if final_has_devanagari:
+        return normalized, "hi-IN"
+    if other_indic_lang is not None:
+        return normalized, other_indic_lang
+    return normalized, "en-IN"
 
 
 def detect_text_language(text: str) -> str:
-    """Select Sarvam TTS BCP-47 language code from response script.
-
-    Uses `hi-IN` when Devanagari characters are present (Hindi or mixed
-    Devanagari+English) and `en-IN` for Latin-script English text. Preserves
-    the original text without translation or transliteration.
-    """
-    has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in text)
-    return "hi-IN" if has_devanagari else "en-IN"
+    """Select Sarvam TTS BCP-47 language code from text script and romanized Hindi cues."""
+    _, resolved_lang = prepare_tts_text_and_language(text, language_mode="auto")
+    return resolved_lang
 
 
 _WEEKDAY_ABBREV_MAP: dict[str, str] = {
@@ -142,10 +866,10 @@ def expand_weekday_abbreviations_for_tts(text: str) -> str:
 
 def select_tts_language(text: str, language_mode: str = "auto") -> str:
     """Resolve the TTS language code from `language_mode` and `text`."""
-    cleaned_mode = language_mode.strip()
-    if cleaned_mode and cleaned_mode.lower() != "auto":
-        return cleaned_mode
-    return detect_text_language(text)
+    _, resolved_lang = prepare_tts_text_and_language(
+        text, language_mode=language_mode
+    )
+    return resolved_lang
 
 
 def split_tts_text(text: str, max_chars: int = MAX_TTS_CHARS_PER_REQUEST) -> list[str]:
@@ -335,6 +1059,273 @@ class SarvamTTS:
             )
         )
         self._client: Any = self._client_factory(settings.sarvam_api_key)
+        self._audio_cache: OrderedDict[tuple[Any, ...], TTSResult] = OrderedDict()
+        self._ws_lock = asyncio.Lock()
+        self._ws_cm: Any | None = None
+        self._ws_sock: Any | None = None
+        self._ws_config_key: tuple[Any, ...] | None = None
+
+    def _cache_key(self, cleaned_text: str, resolved_lang: str) -> tuple[Any, ...]:
+        return (
+            cleaned_text,
+            resolved_lang,
+            self._settings.sarvam_tts_model,
+            self._settings.sarvam_tts_speaker,
+            self._settings.sarvam_tts_output_codec,
+            round(float(self._settings.sarvam_tts_pace), 3),
+            round(float(self._settings.sarvam_tts_pitch), 3),
+            round(float(self._settings.sarvam_tts_loudness), 3),
+            round(float(self._settings.sarvam_tts_temperature), 3),
+        )
+
+    def _get_prewarmed(self, cleaned_text: str, resolved_lang: str) -> TTSResult | None:
+        key = self._cache_key(cleaned_text, resolved_lang)
+        hit = self._audio_cache.get(key)
+        if hit is not None:
+            self._audio_cache.move_to_end(key)
+        return hit
+
+    def _store_prewarmed(self, cleaned_text: str, resolved_lang: str, result: TTSResult) -> None:
+        key = self._cache_key(cleaned_text, resolved_lang)
+        self._audio_cache[key] = result
+        self._audio_cache.move_to_end(key)
+        while len(self._audio_cache) > 64:
+            self._audio_cache.popitem(last=False)
+
+    def get_cached_backchannel(self, *, language_code: str | None = None) -> TTSResult | None:
+        """Return pre-cached zero-latency backchannel audio clip without making network calls."""
+        candidates = ("Okay.", "ठीक है।") if language_code == "en-IN" else ("ठीक है।", "Okay.")
+        for phrase in candidates:
+            cleaned, resolved_lang = prepare_tts_text_and_language(
+                phrase,
+                language_mode=self._settings.sarvam_tts_language_mode,
+                language_code=language_code,
+            )
+            if not cleaned:
+                continue
+            cached = self._get_prewarmed(cleaned, resolved_lang)
+            if cached is not None:
+                return cached
+        return None
+
+    async def prewarm(
+        self,
+        phrases: Sequence[str],
+        *,
+        language_code: str | None = None,
+    ) -> int:
+        """Synthesize and cache static phrases ahead of turns for 0 ms TTS latency."""
+        warmed = 0
+        for raw in phrases:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            cleaned, resolved_lang = prepare_tts_text_and_language(
+                raw,
+                language_mode=self._settings.sarvam_tts_language_mode,
+                language_code=language_code,
+            )
+            if not cleaned or len(cleaned) > 220:
+                continue
+            if self._get_prewarmed(cleaned, resolved_lang) is not None:
+                continue
+            try:
+                res = await self.synthesize(raw, language_code=language_code)
+                if res is not None:
+                    self._store_prewarmed(cleaned, resolved_lang, res)
+                    warmed += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ignoring TTS prewarm failure for phrase: %s", exc)
+        return warmed
+
+    async def prewarm_ws(self, language_code: str = "hi-IN") -> None:
+        """Pre-open and configure the Sarvam TTS WebSocket connection ahead of Turn 1."""
+        streaming_ns = getattr(self._client, "text_to_speech_streaming", None)
+        if streaming_ns is None or not callable(getattr(streaming_ns, "connect", None)):
+            return
+        async with self._ws_lock:
+            try:
+                await asyncio.wait_for(self._ensure_ws(language_code), timeout=4.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ignoring TTS WS prewarm failure: %s", exc)
+
+    async def _close_ws(self) -> None:
+        if self._ws_cm is not None:
+            try:
+                await self._ws_cm.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+        self._ws_cm = None
+        self._ws_sock = None
+        self._ws_config_key = None
+
+    async def _ensure_ws(self, resolved_lang: str) -> Any:
+        streaming_ns = getattr(self._client, "text_to_speech_streaming", None)
+        if streaming_ns is None or not callable(getattr(streaming_ns, "connect", None)):
+            return None
+
+        desired_cfg = (
+            resolved_lang,
+            self._settings.sarvam_tts_speaker,
+            self._settings.sarvam_tts_model,
+            round(float(self._settings.sarvam_tts_pace), 3),
+            round(float(self._settings.sarvam_tts_pitch), 3),
+            round(float(self._settings.sarvam_tts_loudness), 3),
+            round(float(self._settings.sarvam_tts_temperature), 3),
+        )
+        if self._ws_sock is None:
+            self._ws_cm = streaming_ns.connect(
+                model=self._settings.sarvam_tts_model,
+                send_completion_event="true",
+            )
+            self._ws_sock = await self._ws_cm.__aenter__()
+            self._ws_config_key = None
+
+        if self._ws_config_key != desired_cfg:
+            await self._ws_sock.configure(
+                target_language_code=resolved_lang,
+                speaker=self._settings.sarvam_tts_speaker,
+                pitch=self._settings.sarvam_tts_pitch,
+                pace=self._settings.sarvam_tts_pace,
+                loudness=self._settings.sarvam_tts_loudness,
+                speech_sample_rate=22050,
+                enable_preprocessing=True,
+                output_audio_codec="linear16",
+                min_buffer_size=30,
+                max_chunk_length=150,
+                temperature=self._settings.sarvam_tts_temperature,
+            )
+            self._ws_config_key = desired_cfg
+        return self._ws_sock
+
+    async def synthesize_stream(
+        self,
+        text: str,
+        *,
+        turn_id: int | None = None,
+        language_code: str | None = None,
+    ) -> AsyncIterator[TTSResult]:
+        """Stream decoded PCM chunks via Sarvam WebSocket TTS, falling back cleanly to REST."""
+        cleaned, resolved_lang = prepare_tts_text_and_language(
+            text,
+            language_mode=self._settings.sarvam_tts_language_mode,
+            language_code=language_code,
+        )
+        if not cleaned:
+            return
+
+        cached = self._get_prewarmed(cleaned, resolved_lang)
+        if cached is not None:
+            yield replace(cached, chars_synthesized=len(cleaned), cache_hit=True)
+            return
+
+        streaming_ns = getattr(self._client, "text_to_speech_streaming", None)
+        if streaming_ns is None or not callable(getattr(streaming_ns, "connect", None)):
+            res = await self.synthesize(text, turn_id=turn_id, language_code=language_code)
+            if res is not None:
+                yield res
+            return
+
+        turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
+        text_chunks = split_tts_text(cleaned)
+        request_timeout = float(self._settings.sarvam_tts_timeout_seconds)
+        started_at = time.perf_counter()
+        yielded_any = False
+        last_request_id: str | None = None
+
+        async with self._ws_lock:
+            try:
+                sock = await asyncio.wait_for(
+                    self._ensure_ws(resolved_lang), timeout=request_timeout + 2.0
+                )
+                logger.info(
+                    "[%s] Streaming TTS WS request (model=%s, speaker=%s, lang=%s, chunks=%d).",
+                    turn_label,
+                    self._settings.sarvam_tts_model,
+                    self._settings.sarvam_tts_speaker,
+                    resolved_lang,
+                    len(text_chunks),
+                )
+                for chunk_text in text_chunks:
+                    await sock.convert(chunk_text)
+                await sock.flush()
+
+                while True:
+                    msg = await asyncio.wait_for(sock.recv(), timeout=request_timeout + 2.0)
+                    msg_type = getattr(msg, "type", None) or (
+                        msg.get("type") if isinstance(msg, dict) else None
+                    )
+                    data = getattr(msg, "data", None) or (
+                        msg.get("data") if isinstance(msg, dict) else None
+                    )
+                    if msg_type == "audio" and data is not None:
+                        b64_audio = getattr(data, "audio", None) or (
+                            data.get("audio") if isinstance(data, dict) else None
+                        )
+                        last_request_id = getattr(data, "request_id", None) or (
+                            data.get("request_id") if isinstance(data, dict) else last_request_id
+                        )
+                        if not isinstance(b64_audio, str) or not b64_audio.strip():
+                            continue
+                        raw_bytes = base64.b64decode(b64_audio, validate=True)
+                        if not raw_bytes:
+                            continue
+                        if raw_bytes.startswith(b"RIFF"):
+                            samples, sr, ch = _decode_single_wav(raw_bytes)
+                        else:
+                            if len(raw_bytes) % 2 != 0:
+                                raw_bytes = raw_bytes[:-1]
+                            if not raw_bytes:
+                                continue
+                            samples = np.frombuffer(raw_bytes, dtype="<i2").copy()
+                            sr = 22050
+                            ch = 1
+                        yielded_any = True
+                        yield TTSResult(
+                            samples=samples,
+                            sample_rate=sr,
+                            channels=ch,
+                            language_code=resolved_lang,
+                            duration_seconds=len(samples) / float(sr),
+                            request_id=last_request_id,
+                            chars_synthesized=len(cleaned),
+                            cache_hit=False,
+                        )
+                    elif msg_type == "event" and data is not None:
+                        ev_type = getattr(data, "event_type", None) or (
+                            data.get("event_type") if isinstance(data, dict) else None
+                        )
+                        if ev_type == "final":
+                            break
+                    elif msg_type == "error":
+                        err_msg = (
+                            getattr(data, "message", None)
+                            or (data.get("message") if isinstance(data, dict) else None)
+                            or "Sarvam streaming TTS error."
+                        )
+                        raise SarvamTTSError(str(err_msg))
+                logger.info(
+                    "[%s] Sarvam WS TTS stream finished in %.2fs (request_id=%s).",
+                    turn_label,
+                    time.perf_counter() - started_at,
+                    last_request_id,
+                )
+                return
+            except asyncio.CancelledError:
+                await self._close_ws()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                await self._close_ws()
+                if yielded_any:
+                    raise _classify_tts_exception(exc) from exc
+                logger.warning(
+                    "[%s] Sarvam WS TTS unavailable (%s); falling back to REST TTS.",
+                    turn_label,
+                    exc,
+                )
+
+        fallback_res = await self.synthesize(text, turn_id=turn_id, language_code=language_code)
+        if fallback_res is not None:
+            yield fallback_res
 
     async def synthesize(
         self,
@@ -347,14 +1338,18 @@ class SarvamTTS:
 
         Returns None without calling Sarvam when `text` is empty/whitespace.
         """
-        cleaned = expand_weekday_abbreviations_for_tts(text.strip())
+        cleaned, resolved_lang = prepare_tts_text_and_language(
+            text,
+            language_mode=self._settings.sarvam_tts_language_mode,
+            language_code=language_code,
+        )
         if not cleaned:
             logger.debug("Skipping empty text before Sarvam TTS call.")
             return None
-
-        resolved_lang = language_code or select_tts_language(
-            cleaned, self._settings.sarvam_tts_language_mode
-        )
+        cached = self._get_prewarmed(cleaned, resolved_lang)
+        if cached is not None:
+            logger.debug("Using prewarmed Sarvam TTS audio cache hit.")
+            return replace(cached, chars_synthesized=len(cleaned), cache_hit=True)
         turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
         text_chunks = split_tts_text(cleaned)
         request_timeout = float(self._settings.sarvam_tts_timeout_seconds)
@@ -386,6 +1381,7 @@ class SarvamTTS:
                         pitch=self._settings.sarvam_tts_pitch,
                         loudness=self._settings.sarvam_tts_loudness,
                         temperature=self._settings.sarvam_tts_temperature,
+                        enable_preprocessing=True,
                     ),
                     timeout=request_timeout + 2.0,
                 )
@@ -426,10 +1422,13 @@ class SarvamTTS:
             language_code=resolved_lang,
             duration_seconds=audio_duration_s,
             request_id=last_request_id,
+            chars_synthesized=len(cleaned),
+            cache_hit=False,
         )
 
     async def close(self) -> None:
-        """Close any underlying async HTTP client resources."""
+        """Close any underlying async WebSocket and HTTP client resources."""
+        await self._close_ws()
         client_wrapper = getattr(self._client, "_client_wrapper", None)
         httpx_client = getattr(client_wrapper, "httpx_client", None)
         aclose = getattr(httpx_client, "aclose", None)

@@ -18,12 +18,16 @@ from llm.errors import (
     classify_llm_exception,
 )
 from llm.models import LLMMessage, LLMRequest, LLMResponse, LLMRouterResult
+from llm.providers.factory import build_fallback_llm_provider
 from llm.providers.gemini import GeminiProvider
+from llm.providers.openai_compat import OpenAICompatibleProvider
 from llm.router import FallbackLLMRouter
 
 __all__ = [
     "FallbackLLMRouter",
     "GeminiProvider",
+    "OpenAICompatibleProvider",
+    "build_fallback_llm_provider",
     "LLMAuthenticationError",
     "LLMConfigurationError",
     "LLMEmptyResponseError",

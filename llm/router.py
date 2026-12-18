@@ -66,6 +66,12 @@ class FallbackLLMRouter:
 
         self._history: list[LLMMessage] = []
         self._request_lock = asyncio.Lock()
+        self._last_turn_telemetry: dict[str, Any] | None = None
+
+    @property
+    def last_turn_telemetry(self) -> dict[str, Any] | None:
+        """Telemetry (provider, model, used_fallback, usage) from the latest turn."""
+        return dict(self._last_turn_telemetry) if self._last_turn_telemetry is not None else None
 
     @property
     def primary_provider(self) -> LLMProvider:
@@ -289,6 +295,7 @@ class FallbackLLMRouter:
         turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
 
         async with self._request_lock:
+            self._last_turn_telemetry = None
             self._check_not_cancelled()
             if self._is_stale(generation_id):
                 logger.info("[%s] Stale generation aborted before primary attempt.", turn_label)
@@ -333,6 +340,18 @@ class FallbackLLMRouter:
                     primary_resp.provider,
                     primary_resp.model,
                 )
+                usage = (
+                    primary_resp.metadata.get("usage")
+                    if isinstance(primary_resp.metadata, dict)
+                    else None
+                ) or getattr(self._primary, "last_usage", None)
+                self._last_turn_telemetry = {
+                    "provider": primary_resp.provider,
+                    "model": primary_resp.model,
+                    "used_fallback": False,
+                    "primary_error_category": None,
+                    "usage": dict(usage) if isinstance(usage, dict) else None,
+                }
                 return LLMRouterResult(
                     text=primary_resp.text,
                     provider=primary_resp.provider,
@@ -399,6 +418,18 @@ class FallbackLLMRouter:
                 fallback_resp.model,
                 primary_error.category.value,
             )
+            usage = (
+                fallback_resp.metadata.get("usage")
+                if isinstance(fallback_resp.metadata, dict)
+                else None
+            ) or getattr(self._fallback, "last_usage", None)
+            self._last_turn_telemetry = {
+                "provider": fallback_resp.provider,
+                "model": fallback_resp.model,
+                "used_fallback": True,
+                "primary_error_category": primary_error.category.value,
+                "usage": dict(usage) if isinstance(usage, dict) else None,
+            }
             return LLMRouterResult(
                 text=fallback_resp.text,
                 provider=fallback_resp.provider,
@@ -480,6 +511,7 @@ class FallbackLLMRouter:
         turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
 
         async with self._request_lock:
+            self._last_turn_telemetry = None
             self._check_not_cancelled()
             if self._is_stale(generation_id):
                 logger.info("[%s] Stale generation aborted before primary stream.", turn_label)
@@ -548,6 +580,14 @@ class FallbackLLMRouter:
                             f"{self._primary.provider_name} stream returned empty response text.",
                             provider=self._primary.provider_name,
                         )
+                    primary_usage = getattr(self._primary, "last_usage", None)
+                    self._last_turn_telemetry = {
+                        "provider": self._primary.provider_name,
+                        "model": self._primary.model_name,
+                        "used_fallback": False,
+                        "primary_error_category": None,
+                        "usage": dict(primary_usage) if isinstance(primary_usage, dict) else None,
+                    }
                     if auto_commit and not self._is_stale(generation_id):
                         self._history.append(LLMMessage(role="user", text=cleaned_input))
                         self._history.append(LLMMessage(role="assistant", text=full_text))
@@ -565,6 +605,18 @@ class FallbackLLMRouter:
                     )
                     if self._is_stale(generation_id):
                         return
+                    primary_usage = (
+                        primary_resp.metadata.get("usage")
+                        if isinstance(primary_resp.metadata, dict)
+                        else None
+                    ) or getattr(self._primary, "last_usage", None)
+                    self._last_turn_telemetry = {
+                        "provider": primary_resp.provider,
+                        "model": primary_resp.model,
+                        "used_fallback": False,
+                        "primary_error_category": None,
+                        "usage": dict(primary_usage) if isinstance(primary_usage, dict) else None,
+                    }
                     yielded_any = True
                     yield primary_resp.text
                     if auto_commit and not self._is_stale(generation_id):
@@ -594,6 +646,76 @@ class FallbackLLMRouter:
                 timeout_seconds=self._fallback_timeout_seconds,
                 generation_id=generation_id,
             )
+            logger.warning(
+                "[%s] Primary LLM failed (%s); failing over to fallback provider %s (%s).",
+                turn_label,
+                primary_error.category.value,
+                self._fallback.provider_name,
+                self._fallback.model_name,
+            )
+            fb_stream_fn = getattr(self._fallback, "generate_stream", None)
+            if callable(fb_stream_fn):
+                fb_chunks: list[str] = []
+                fb_yielded = False
+                fb_gen: Any = None
+                fb_stream_err: LLMError | None = None
+                try:
+                    fb_gen = fb_stream_fn(fallback_req, commit_history=False)
+                    async for fb_chunk in fb_gen:
+                        self._check_not_cancelled()
+                        if self._is_stale(generation_id):
+                            raise asyncio.CancelledError("Stale generation aborted during fallback stream.")
+                        if isinstance(fb_chunk, str) and fb_chunk:
+                            fb_yielded = True
+                            fb_chunks.append(fb_chunk)
+                            yield fb_chunk
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    classified_fb = classify_llm_exception(exc, provider=self._fallback.provider_name)
+                    if fb_yielded:
+                        raise classified_fb from exc
+                    fb_stream_err = classified_fb
+                finally:
+                    if fb_gen is not None:
+                        try:
+                            if inspect.isasyncgen(fb_gen):
+                                if inspect.getasyncgenstate(fb_gen) in (
+                                    inspect.AGEN_CREATED,
+                                    inspect.AGEN_SUSPENDED,
+                                ):
+                                    await fb_gen.aclose()
+                            else:
+                                aclose_fn = getattr(fb_gen, "aclose", None)
+                                if callable(aclose_fn):
+                                    await aclose_fn()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                if fb_stream_err is None:
+                    fb_text = "".join(fb_chunks).strip()
+                    if not fb_text:
+                        raise LLMEmptyResponseError(
+                            f"{self._fallback.provider_name} fallback stream returned empty text.",
+                            provider=self._fallback.provider_name,
+                        )
+                    fb_usage = getattr(self._fallback, "last_usage", None)
+                    self._last_turn_telemetry = {
+                        "provider": self._fallback.provider_name,
+                        "model": self._fallback.model_name,
+                        "used_fallback": True,
+                        "primary_error_category": primary_error.category.value,
+                        "usage": dict(fb_usage) if isinstance(fb_usage, dict) else None,
+                    }
+                    if auto_commit and not self._is_stale(generation_id):
+                        self._history.append(LLMMessage(role="user", text=cleaned_input))
+                        self._history.append(LLMMessage(role="assistant", text=fb_text))
+                        self._trim_history()
+                        self._sync_underlying_history()
+                    return
+                if not fb_stream_err.retryable or self._fallback_retry_limit <= 0:
+                    raise fb_stream_err
+
             fallback_resp = await self._invoke_provider(
                 self._fallback,
                 fallback_req,
@@ -604,6 +726,18 @@ class FallbackLLMRouter:
             if self._is_stale(generation_id):
                 return
 
+            fb_usage = (
+                fallback_resp.metadata.get("usage")
+                if isinstance(fallback_resp.metadata, dict)
+                else None
+            ) or getattr(self._fallback, "last_usage", None)
+            self._last_turn_telemetry = {
+                "provider": fallback_resp.provider,
+                "model": fallback_resp.model,
+                "used_fallback": True,
+                "primary_error_category": primary_error.category.value,
+                "usage": dict(fb_usage) if isinstance(fb_usage, dict) else None,
+            }
             yield fallback_resp.text
             if auto_commit and not self._is_stale(generation_id):
                 self._history.append(LLMMessage(role="user", text=cleaned_input))

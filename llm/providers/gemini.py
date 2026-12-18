@@ -46,6 +46,17 @@ class GeminiProvider:
             "commit_history",
             default=True,
         )
+        self._reply_accepts_timeout_seconds = self._probe_param(
+            getattr(client, "generate_reply", None),
+            "timeout_seconds",
+            default=False,
+        )
+        self._stream_accepts_timeout_seconds = self._probe_param(
+            stream_fn,
+            "timeout_seconds",
+            default=False,
+        )
+        self._last_usage: dict[str, int] | None = None
 
     @staticmethod
     def _probe_param(fn: Any, param_name: str, *, default: bool) -> bool:
@@ -81,8 +92,14 @@ class GeminiProvider:
         """Underlying `GeminiLLM` (or test fake) instance."""
         return self._client
 
+    @property
+    def last_usage(self) -> dict[str, int] | None:
+        """Token usage captured from the most recent completed call."""
+        return dict(self._last_usage) if self._last_usage is not None else None
+
     async def generate(self, request: LLMRequest) -> LLMResponse:
         """Execute one turn against the wrapped `GeminiLLM` without corrupting its history on error."""
+        self._last_usage = None
         started_at = time.perf_counter()
         has_real_history = isinstance(getattr(self._client, "_history", None), list)
         prior_history: list[Any] | None = None
@@ -97,6 +114,12 @@ class GeminiProvider:
             kwargs: dict[str, Any] = {"turn_id": request.turn_id}
             if self._reply_accepts_system_instruction and request.system_instruction:
                 kwargs["system_instruction"] = request.system_instruction
+            if (
+                self._reply_accepts_timeout_seconds
+                and request.timeout_seconds is not None
+                and request.timeout_seconds > 0
+            ):
+                kwargs["timeout_seconds"] = request.timeout_seconds
 
             coro = self._client.generate_reply(
                 request.user_text,
@@ -139,12 +162,18 @@ class GeminiProvider:
                 provider=self._provider_name,
             )
 
+        raw_usage = getattr(self._client, "last_usage", None)
+        self._last_usage = dict(raw_usage) if isinstance(raw_usage, dict) else None
+        resp_meta: dict[str, Any] = {"turn_id": request.turn_id}
+        if self._last_usage is not None:
+            resp_meta["usage"] = dict(self._last_usage)
+
         return LLMResponse(
             text=cleaned,
             provider=self._provider_name,
             model=self._model_name,
             latency_seconds=latency_s,
-            metadata={"turn_id": request.turn_id},
+            metadata=resp_meta,
         )
 
     async def generate_stream(
@@ -154,6 +183,7 @@ class GeminiProvider:
         commit_history: bool = False,
     ) -> AsyncIterator[str]:
         """Stream text deltas from the wrapped `GeminiLLM` without corrupting history."""
+        self._last_usage = None
         stream_fn = getattr(self._client, "generate_reply_stream", None)
         if not callable(stream_fn):
             response = await self.generate(request)
@@ -177,11 +207,42 @@ class GeminiProvider:
                 kwargs["system_instruction"] = request.system_instruction
             if self._stream_accepts_commit_history:
                 kwargs["commit_history"] = commit_history
+            if (
+                self._stream_accepts_timeout_seconds
+                and request.timeout_seconds is not None
+                and request.timeout_seconds > 0
+            ):
+                kwargs["timeout_seconds"] = request.timeout_seconds
 
             stream_gen = stream_fn(request.user_text, **kwargs)
-            async for chunk in stream_gen:
-                if isinstance(chunk, str) and chunk:
-                    yield chunk
+            timeout_s = (
+                float(request.timeout_seconds)
+                if request.timeout_seconds is not None and request.timeout_seconds > 0
+                else None
+            )
+            if timeout_s is not None:
+                async with asyncio.timeout(timeout_s + 2.5):
+                    stream_iter = stream_gen.__aiter__()
+                    first_timeout_applied = False
+                    while True:
+                        try:
+                            if not first_timeout_applied:
+                                first_timeout_applied = True
+                                chunk = await asyncio.wait_for(
+                                    stream_iter.__anext__(), timeout=timeout_s
+                                )
+                            else:
+                                chunk = await stream_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        if isinstance(chunk, str) and chunk:
+                            yield chunk
+            else:
+                async for chunk in stream_gen:
+                    if isinstance(chunk, str) and chunk:
+                        yield chunk
+            raw_usage = getattr(self._client, "last_usage", None)
+            self._last_usage = dict(raw_usage) if isinstance(raw_usage, dict) else None
         except asyncio.CancelledError:
             raise
         except Exception as exc:

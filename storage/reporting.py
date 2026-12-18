@@ -369,6 +369,8 @@ def format_call_detail(
         f"Student ID       : {safe['student_id'] or '[REDACTED/UNVERIFIED]'}",
         f"Student Name     : {safe['student_name'] or '[REDACTED/UNVERIFIED]'}",
     ]
+    if safe["conversation_summary"]:
+        lines.append(f"Summary          : {safe['conversation_summary']}")
     if safe["error_message"]:
         lines.append(f"Error            : {safe['error_message']}")
     lines.append("")
