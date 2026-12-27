@@ -164,7 +164,8 @@ def test_deployment_artifacts_and_gitignore_consistency() -> None:
     assert "NEXT_PUBLIC_API_BASE_URL" in amplify_txt
 
     compose_txt = (REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
-    assert "app.workers.runner" in compose_txt
+    assert "backend_api:" in compose_txt
+    assert "voice_worker:" not in compose_txt
     assert 'profiles: ["migrate"]' in compose_txt
     assert "service_completed_successfully" not in compose_txt
     assert "backend/.env.production:/app/backend/.env.production" not in compose_txt

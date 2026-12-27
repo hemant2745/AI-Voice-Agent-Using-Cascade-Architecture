@@ -26,6 +26,50 @@ if str(REPO_ROOT_DIR) not in sys.path:
 logger = logging.getLogger("cv_platform_backend.worker_runner")
 
 
+def build_concurrent_campaign_worker(
+    settings: BackendSettings,
+    *,
+    db_mgr: DatabaseManager,
+    encryptor: CredentialEncryptor,
+    telephony_registry: TelephonySessionRegistry,
+    redis_mgr: RedisManager | None = None,
+    redis_client: Any | None = None,
+) -> ConcurrentCampaignWorker:
+    """Construct `BackgroundJobQueue`, `VoiceExecutionService`, and `ConcurrentCampaignWorker` using shared managers."""
+    resolved_redis_client = (
+        redis_client if redis_client is not None else getattr(redis_mgr, "client", None)
+    )
+    queue = BackgroundJobQueue(resolved_redis_client)
+
+    execution_service = VoiceExecutionService(
+        session_factory=db_mgr.session_factory,
+        encryptor=encryptor,
+        telephony_enabled=settings.telephony_enabled,
+        telephony_registry=telephony_registry,
+        public_webhook_base_url=settings.vobiz_public_webhook_base_url,
+        public_ws_base_url=settings.vobiz_public_ws_base_url,
+        ring_timeout_seconds=settings.vobiz_ring_timeout_seconds,
+    )
+
+    return ConcurrentCampaignWorker(
+        session_factory=db_mgr.session_factory,
+        execution_service=execution_service,
+        queue=queue,
+        worker_id=settings.worker_routing_id,
+        max_concurrent_calls=settings.max_concurrent_calls,
+        claim_ttl_seconds=settings.claim_ttl_seconds,
+        stale_in_progress_seconds=settings.stale_in_progress_seconds,
+        worker_poll_interval_seconds=settings.worker_poll_interval_seconds,
+        shutdown_grace_period_seconds=settings.shutdown_grace_period_seconds,
+        redis_lock_fail_closed=True,
+        recover_on_poll=True,
+        telephony_registry=telephony_registry,
+        public_webhook_base_url=settings.vobiz_public_webhook_base_url,
+        public_ws_base_url=settings.vobiz_public_ws_base_url,
+        ring_timeout_seconds=settings.vobiz_ring_timeout_seconds,
+    )
+
+
 def build_worker_components(
     settings: BackendSettings,
 ) -> tuple[DatabaseManager, RedisManager, ConcurrentCampaignWorker]:
@@ -40,8 +84,6 @@ def build_worker_components(
     )
     redis_mgr = RedisManager(settings.redis_url)
     encryptor = CredentialEncryptor(settings.credential_encryption_key)
-    queue = BackgroundJobQueue(redis_mgr.client)
-
     route_store = RedisWorkerRouteStore(redis_mgr.client)
     registry = TelephonySessionRegistry(
         worker_id=settings.worker_routing_id,
@@ -50,33 +92,12 @@ def build_worker_components(
         require_route_store=settings.telephony_multi_worker_routing_required,
         route_ttl_seconds=settings.vobiz_route_ttl_seconds,
     )
-
-    execution_service = VoiceExecutionService(
-        session_factory=db_mgr.session_factory,
+    worker = build_concurrent_campaign_worker(
+        settings,
+        db_mgr=db_mgr,
+        redis_mgr=redis_mgr,
         encryptor=encryptor,
-        telephony_enabled=settings.telephony_enabled,
         telephony_registry=registry,
-        public_webhook_base_url=settings.vobiz_public_webhook_base_url,
-        public_ws_base_url=settings.vobiz_public_ws_base_url,
-        ring_timeout_seconds=settings.vobiz_ring_timeout_seconds,
-    )
-
-    worker = ConcurrentCampaignWorker(
-        session_factory=db_mgr.session_factory,
-        execution_service=execution_service,
-        queue=queue,
-        worker_id=settings.worker_routing_id,
-        max_concurrent_calls=settings.max_concurrent_calls,
-        claim_ttl_seconds=settings.claim_ttl_seconds,
-        stale_in_progress_seconds=settings.stale_in_progress_seconds,
-        worker_poll_interval_seconds=settings.worker_poll_interval_seconds,
-        shutdown_grace_period_seconds=settings.shutdown_grace_period_seconds,
-        redis_lock_fail_closed=True,
-        recover_on_poll=True,
-        telephony_registry=registry,
-        public_webhook_base_url=settings.vobiz_public_webhook_base_url,
-        public_ws_base_url=settings.vobiz_public_ws_base_url,
-        ring_timeout_seconds=settings.vobiz_ring_timeout_seconds,
     )
     return db_mgr, redis_mgr, worker
 

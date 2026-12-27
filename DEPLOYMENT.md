@@ -4,7 +4,7 @@ This guide explains how to verify the repository locally, push it safely to GitH
 
 > **Important Architecture Split**
 > - **AWS Amplify** hosts only the Next.js frontend (`frontend/`).
-> - **AWS EC2 (Docker Compose)** runs PostgreSQL, Redis, FastAPI (`backend_api`), the persistent Cascade campaign worker (`voice_worker`), and Nginx (`443` HTTPS + WSS).
+> - **AWS EC2 (Docker Compose)** runs PostgreSQL, Redis, FastAPI + embedded Cascade campaign worker (`backend_api`), and Nginx (`443` HTTPS + WSS).
 > - **Do not** attempt to run Python workers, PostgreSQL, or Redis inside AWS Amplify.
 
 ---
@@ -126,7 +126,30 @@ Launch an Ubuntu 24.04 LTS EC2 instance in **`ap-south-1` (Mumbai)** (`t4g.small
    newgrp docker
    docker compose version
    ```
-3. **Clone the repo on the server:**
+3. **Configure a 2 GB Swap File on Ubuntu ARM64 (Required for 2 GB RAM instances before Docker builds):**
+   ```bash
+   # Check whether swap already exists
+   swapon --show
+   free -h
+
+   # Create and activate /swapfile only if no active swap is present
+   if [ -z "$(swapon --show --noheadings)" ]; then
+     sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
+     sudo chmod 600 /swapfile
+     sudo mkswap /swapfile
+     sudo swapon /swapfile
+   fi
+
+   # Persist swap across reboots without adding duplicate entries
+   if ! grep -qF '/swapfile none swap sw 0 0' /etc/fstab; then
+     echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+   fi
+
+   # Verify active swap and permissions
+   free -h
+   swapon --show
+   ```
+4. **Clone the repo on the server:**
    ```bash
    git clone <YOUR_GITHUB_REPO_URL> /opt/cv-voice-platform
    cd /opt/cv-voice-platform
@@ -182,13 +205,12 @@ Launch an Ubuntu 24.04 LTS EC2 instance in **`ap-south-1` (Mumbai)** (`t4g.small
    # Run Alembic migrations EXPLICITLY (migrations never run automatically on normal restarts)
    docker compose --env-file .env.production -f docker-compose.prod.yml --profile migrate run --rm migrate
 
-   # Build and start backend API, voice worker, and Nginx
-   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build backend_api voice_worker nginx
+   # Build and start backend API (with embedded voice worker) and Nginx
+   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build backend_api nginx
    docker compose --env-file .env.production -f docker-compose.prod.yml exec nginx nginx -t
    ```
-   - `backend_api` and `voice_worker` inject `backend/.env.production` purely via Compose `env_file:` (no host file mount needed inside non-root containers) and verify PostgreSQL `alembic_version` == repository head at startup.
-   - `backend_api` runs with `--workers 1` and `--forwarded-allow-ips 127.0.0.1,172.16.0.0/12` (trusting only localhost and private Docker Compose bridge Nginx proxy subnets).
-   - `voice_worker` runs `python -m app.workers.runner` with `SIGTERM` graceful shutdown (`stop_grace_period: 30s`).
+   - `backend_api` injects `backend/.env.production` purely via Compose `env_file:` (no host file mount needed inside non-root containers) and verifies PostgreSQL `alembic_version` == repository head at startup.
+   - `backend_api` runs with `--workers 1` and `--forwarded-allow-ips 127.0.0.1,172.16.0.0/12` (trusting only localhost and private Docker Compose bridge Nginx proxy subnets), and embeds `ConcurrentCampaignWorker` inside FastAPI lifespan (`stop_grace_period: 30s`) so HTTP webhooks, WSS media streams, and the worker share one `TelephonySessionRegistry`.
 
 ---
 
@@ -202,7 +224,7 @@ Launch an Ubuntu 24.04 LTS EC2 instance in **`ap-south-1` (Mumbai)** (`t4g.small
    docker compose --env-file .env.production -f docker-compose.prod.yml exec backend_api \
      curl -s http://127.0.0.1:8000/api/v1/telephony/vobiz/readiness
    ```
-5. Only when `ready_for_sandbox_enable` is `true` and outbound sandbox test calls are approved, set `TELEPHONY_ENABLED=true` in `backend/.env.production` and restart `backend_api` and `voice_worker`.
+5. Only when `ready_for_sandbox_enable` is `true` and outbound sandbox test calls are approved, set `TELEPHONY_ENABLED=true` in `backend/.env.production` and restart `backend_api`.
 
 ---
 
@@ -221,11 +243,11 @@ Launch an Ubuntu 24.04 LTS EC2 instance in **`ap-south-1` (Mumbai)** (`t4g.small
     sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom' > "backups/cv_voice_${TS}.dump"
 
   # 2. Rebuild image and apply migrations explicitly when new migrations exist
-  docker compose --env-file .env.production -f docker-compose.prod.yml --profile migrate build migrate backend_api voice_worker
+  docker compose --env-file .env.production -f docker-compose.prod.yml --profile migrate build migrate backend_api
   docker compose --env-file .env.production -f docker-compose.prod.yml --profile migrate run --rm migrate
 
-  # 3. Restart API and voice worker (ordinary up/restart never runs migrations automatically)
-  docker compose --env-file .env.production -f docker-compose.prod.yml up -d backend_api voice_worker
+  # 3. Restart API (with embedded voice worker; ordinary up/restart never runs migrations automatically)
+  docker compose --env-file .env.production -f docker-compose.prod.yml up -d backend_api
   ```
 
 ---
@@ -242,7 +264,7 @@ curl -s -o /dev/null -w "%{http_code}\n" https://api.your-domain.com/api/v1/tele
 
 # Container status and recent logs on EC2
 docker compose --env-file .env.production -f docker-compose.prod.yml ps
-docker compose --env-file .env.production -f docker-compose.prod.yml logs --tail=50 backend_api voice_worker nginx
+docker compose --env-file .env.production -f docker-compose.prod.yml logs --tail=50 backend_api nginx
 ```
 
 ---
@@ -262,11 +284,11 @@ ls -lh "backups/cv_voice_${TS}.dump"
 
 ### Safe database restore procedure
 
-> **WARNING — DESTRUCTIVE OPERATION:** Restoring a dump with `--clean` drops and recreates existing tables/rows and overwrites any data written after the backup timestamp. Always stop `backend_api` and `voice_worker` first, take a safety snapshot of the current database if recoverable, and test restores on staging before touching production.
+> **WARNING — DESTRUCTIVE OPERATION:** Restoring a dump with `--clean` drops and recreates existing tables/rows and overwrites any data written after the backup timestamp. Always stop `backend_api` first, take a safety snapshot of the current database if recoverable, and test restores on staging before touching production.
 
 ```bash
-# 1. Stop API and worker so no connections modify data during restore
-docker compose --env-file .env.production -f docker-compose.prod.yml stop backend_api voice_worker
+# 1. Stop API and embedded worker so no connections modify data during restore
+docker compose --env-file .env.production -f docker-compose.prod.yml stop backend_api
 
 # 2. Restore from chosen timestamped dump (replace <DUMP_FILE> carefully)
 docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres \
@@ -281,18 +303,18 @@ docker compose --env-file .env.production -f docker-compose.prod.yml exec -T pos
 ### Rolling back application code or schema
 
 - **Frontend (AWS Amplify):** In Amplify Console → **Deployments**, click **Redeploy this version** on the last green build.
-- **Backend / Worker (EC2):**
+- **Backend / Embedded Worker (EC2):**
   ```bash
   cd /opt/cv-voice-platform
   git log -n 5 --oneline
   git checkout <LAST_KNOWN_GOOD_COMMIT>
-  docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build backend_api voice_worker
+  docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build backend_api
   ```
 - **If rolling back a schema migration:** Take a fresh backup first, then either restore your pre-migration dump or run an explicit Alembic downgrade:
   ```bash
   docker compose --env-file .env.production -f docker-compose.prod.yml --profile migrate run --rm migrate \
     alembic -c /app/backend/alembic.ini downgrade -1
   ```
-  Restart `backend_api` and `voice_worker` and confirm `curl -s https://api.your-domain.com/api/v1/health` reports `"status": "ok"`.
+  Restart `backend_api` and confirm `curl -s https://api.your-domain.com/api/v1/health` reports `"status": "ok"`.
 - **Emergency Telephony Kill Switch:** Set `TELEPHONY_ENABLED=false` in `backend/.env.production` and run:
-  `docker compose --env-file .env.production -f docker-compose.prod.yml up -d backend_api voice_worker`
+  `docker compose --env-file .env.production -f docker-compose.prod.yml up -d backend_api`

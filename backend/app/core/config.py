@@ -64,12 +64,13 @@ class BackendSettings(BaseSettings):
     max_upload_bytes: int = Field(default=5 * 1024 * 1024, ge=1024)
 
     max_concurrent_calls: int = Field(default=2, ge=1, le=20)
+    embedded_worker_enabled: bool = True
     claim_ttl_seconds: int = Field(default=300, ge=10)
     stale_in_progress_seconds: float = Field(default=600.0, ge=1.0)
     worker_poll_interval_seconds: float = Field(default=0.25, ge=0.02)
     shutdown_grace_period_seconds: float = Field(default=15.0, ge=0.1)
-    db_pool_size: int = Field(default=10, ge=2)
-    db_max_overflow: int = Field(default=15, ge=0)
+    db_pool_size: int = Field(default=5, ge=2)
+    db_max_overflow: int = Field(default=5, ge=0)
     db_pool_timeout_seconds: float = Field(default=30.0, ge=1.0)
 
     # Stage 5 Telephony (strictly disabled by default; requires explicit approval & KYC)

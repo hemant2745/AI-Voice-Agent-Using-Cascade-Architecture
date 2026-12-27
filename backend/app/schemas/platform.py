@@ -26,6 +26,7 @@ class HealthResponse(BaseModel):
     environment: str
     database: DependencyHealth
     redis: DependencyHealth
+    worker: DependencyHealth | None = None
     timestamp: datetime
 
 

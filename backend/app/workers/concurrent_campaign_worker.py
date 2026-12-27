@@ -842,40 +842,74 @@ class ConcurrentCampaignWorker:
         self,
         stop_event: asyncio.Event,
     ) -> list[WorkerJobOutcome]:
-        """Continuous bounded concurrent polling loop with graceful shutdown."""
+        """Continuous bounded concurrent polling loop with backoff and graceful shutdown."""
         outcomes: list[WorkerJobOutcome] = []
         lag_stop = asyncio.Event()
         lag_task = asyncio.create_task(self._sample_loop_lag(lag_stop), name="loop-lag-sampler")
         in_flight: set[asyncio.Task[WorkerJobOutcome]] = set()
+        consecutive_poll_errors = 0
 
         try:
             while not stop_event.is_set():
+                iteration_error = False
+
                 if self._recover_on_poll:
-                    with contextlib.suppress(Exception):
+                    try:
                         await self.recover_stale_in_progress_jobs()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        iteration_error = True
+                        logger.warning(
+                            "Concurrent worker stale recovery failed during poll: %s",
+                            redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
+                        )
 
                 free_slots = self._max_concurrent_calls - len(in_flight)
-                redis_error_seen = False
-                if free_slots > 0:
+                if free_slots > 0 and not stop_event.is_set():
                     try:
                         candidates = await self._pick_batch_candidates(free_slots)
+                    except asyncio.CancelledError:
+                        raise
                     except RedisQueueUnavailableError as exc:
                         outcomes.append(WorkerJobOutcome(action="redis_unavailable", detail=str(exc)))
                         candidates = []
-                        redis_error_seen = True
+                        iteration_error = True
+                        logger.warning(
+                            "Concurrent worker Redis poll failed: %s",
+                            redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        safe_err = redact_sensitive_text(f"{type(exc).__name__}: {exc}")
+                        outcomes.append(WorkerJobOutcome(action="failed", detail=safe_err))
+                        candidates = []
+                        iteration_error = True
+                        logger.warning("Concurrent worker DB/poll failed: %s", safe_err)
 
                     for camp_id, cs_id, call_id in candidates:
                         if stop_event.is_set():
                             break
-                        task, imm_outcome = await self._try_claim_and_dispatch(
-                            campaign_id=camp_id,
-                            camp_student_id=cs_id,
-                            requested_call_id=call_id,
-                        )
+                        try:
+                            task, imm_outcome = await self._try_claim_and_dispatch(
+                                campaign_id=camp_id,
+                                camp_student_id=cs_id,
+                                requested_call_id=call_id,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            safe_err = redact_sensitive_text(f"{type(exc).__name__}: {exc}")
+                            outcomes.append(WorkerJobOutcome(action="failed", detail=safe_err))
+                            iteration_error = True
+                            logger.warning("Concurrent worker dispatch error: %s", safe_err)
+                            continue
+
                         if task is not None:
                             in_flight.add(task)
                         elif imm_outcome is not None:
                             outcomes.append(imm_outcome)
+                            if imm_outcome.action in ("redis_unavailable", "failed"):
+                                iteration_error = True
 
                 if in_flight:
                     await self._collect_done_tasks(
@@ -883,12 +917,25 @@ class ConcurrentCampaignWorker:
                         outcomes=outcomes,
                         timeout=self._worker_poll_interval_seconds,
                     )
-                else:
-                    sleep_s = self._worker_poll_interval_seconds * (2.0 if redis_error_seen else 1.0)
+
+                if iteration_error:
+                    consecutive_poll_errors += 1
+                    base_backoff = max(self._worker_poll_interval_seconds, 0.5)
+                    backoff_s = min(30.0, base_backoff * (2 ** min(consecutive_poll_errors - 1, 6)))
                     try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=sleep_s)
+                        await asyncio.wait_for(stop_event.wait(), timeout=backoff_s)
                     except asyncio.TimeoutError:
                         continue
+                else:
+                    consecutive_poll_errors = 0
+                    if not in_flight:
+                        try:
+                            await asyncio.wait_for(
+                                stop_event.wait(),
+                                timeout=self._worker_poll_interval_seconds,
+                            )
+                        except asyncio.TimeoutError:
+                            continue
 
             # Graceful shutdown: give active calls up to grace period, then cancel cleanly
             if in_flight:

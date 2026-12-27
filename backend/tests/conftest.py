@@ -48,6 +48,7 @@ async def api_client(tmp_path: Path, test_fernet_key: str) -> AsyncIterator[Asyn
         alembic_database_url=f"sqlite:///{db_file.as_posix()}",
         redis_url="redis://localhost:6379/15",
         credential_encryption_key=test_fernet_key,
+        embedded_worker_enabled=False,
         max_upload_bytes=128 * 1024,
         agents_discovery_dir=repo_root / "agents",
         prompts_dir=repo_root / "prompts",

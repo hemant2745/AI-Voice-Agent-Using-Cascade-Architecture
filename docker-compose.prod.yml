@@ -2,12 +2,26 @@
 # Usage:
 #   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
 # Note: Only Nginx publishes ports 80/443 publicly. PostgreSQL, Redis, and FastAPI stay private.
+#       ConcurrentCampaignWorker runs embedded inside backend_api (--workers 1) to share TelephonySessionRegistry.
 
 services:
   postgres:
     image: postgres:16-alpine
     container_name: cv_prod_postgres
     restart: unless-stopped
+    mem_limit: 512m
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "effective_cache_size=384MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=40"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -19,6 +33,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - cv_private
 
@@ -26,7 +45,17 @@ services:
     image: redis:7-alpine
     container_name: cv_prod_redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+    mem_limit: 192m
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      - "--maxmemory"
+      - "128mb"
+      - "--maxmemory-policy"
+      - "noeviction"
     volumes:
       - cv_prod_redis_data:/data
     healthcheck:
@@ -34,6 +63,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - cv_private
 
@@ -59,6 +93,7 @@ services:
       dockerfile: Dockerfile
     container_name: cv_prod_backend_api
     restart: unless-stopped
+    mem_limit: 900m
     env_file:
       - backend/.env.production
     expose:
@@ -74,26 +109,13 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
-    stop_grace_period: 20s
-    networks:
-      - cv_private
-
-  voice_worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: cv_prod_voice_worker
-    restart: unless-stopped
-    env_file:
-      - backend/.env.production
-    command: ["python", "-m", "app.workers.runner"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
     stop_signal: SIGTERM
     stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - cv_private
 
@@ -111,6 +133,11 @@ services:
     depends_on:
       backend_api:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - cv_private
 

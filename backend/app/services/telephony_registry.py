@@ -348,6 +348,10 @@ class TelephonySessionRegistry:
         async with self._lock:
             return self._ext_to_call_id.get(external_call_id)
 
+    async def active_session_count(self) -> int:
+        async with self._lock:
+            return sum(1 for sess in self._sessions.values() if not sess.closed)
+
     async def get_terminal_outcome(self, call_id: str) -> str | None:
         async with self._lock:
             sess = self._sessions.get(call_id)
