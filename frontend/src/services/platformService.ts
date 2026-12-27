@@ -28,6 +28,10 @@ import type {
   StudentImportPreviewResponse,
   UsageRecord,
 } from "@/types/platform";
+import type {
+  CreateProviderApiPayload,
+  UpdateProviderApiPayload,
+} from "@/lib/providerCredentials";
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -394,17 +398,9 @@ export const backendApi = {
     return res.items.map(mapBackendProvider);
   },
 
-  async createProviderProfile(payload: {
-    name: string;
-    provider_type: ProviderCategory;
-    provider_name: string;
-    model_name: string;
-    voice_name: string | null;
-    api_key?: string;
-    is_default: boolean;
-    is_active: boolean;
-    configuration: Record<string, unknown>;
-  }): Promise<ProviderProfile> {
+  async createProviderProfile(
+    payload: CreateProviderApiPayload
+  ): Promise<ProviderProfile> {
     const created = await apiRequest<BackendProvider>("/api/v1/providers", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -414,7 +410,7 @@ export const backendApi = {
 
   async updateProviderProfile(
     id: string,
-    payload: Record<string, unknown>
+    payload: UpdateProviderApiPayload
   ): Promise<ProviderProfile> {
     const updated = await apiRequest<BackendProvider>(`/api/v1/providers/${id}`, {
       method: "PUT",

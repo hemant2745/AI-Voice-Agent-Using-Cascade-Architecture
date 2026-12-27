@@ -83,6 +83,36 @@ export interface ProviderProfile {
   lastTestResult: ProviderTestResult | null;
 }
 
+export interface AddProviderProfileInput {
+  category: ProviderCategory;
+  providerKey: string;
+  providerName: string;
+  profileName: string;
+  /** Transient raw API key passed directly to backend POST; never persisted in client state. */
+  apiKey?: string;
+  maskedApiKey?: string;
+  model: string;
+  voice: string;
+  language: string;
+  status: "active" | "inactive";
+  isDefault: boolean;
+  endpointUrl: string;
+  extraSettings: Record<string, string | number | boolean>;
+}
+
+export interface UpdateProviderProfilePatch {
+  profileName?: string;
+  /** Transient raw API key passed to backend PUT only when rotating credential; omit to retain existing key. */
+  apiKey?: string;
+  model?: string;
+  voice?: string;
+  language?: string;
+  status?: "active" | "inactive";
+  isDefault?: boolean;
+  endpointUrl?: string;
+  extraSettings?: Record<string, string | number | boolean>;
+}
+
 export interface PromptVersion {
   version: string;
   status: "draft" | "published" | "archived";

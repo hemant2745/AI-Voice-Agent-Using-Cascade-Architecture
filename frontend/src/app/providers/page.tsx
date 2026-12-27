@@ -14,6 +14,10 @@ import {
   Wifi,
 } from "lucide-react";
 import { usePlatform } from "@/context/PlatformContext";
+import {
+  sanitizeProviderErrorMessage,
+  validateProviderCredentialInput,
+} from "@/lib/providerCredentials";
 import { StatusBadge, statusToVariant } from "@/components/ui/Badges";
 import { Modal } from "@/components/ui/Modal";
 import type { ProviderCategory, ProviderProfile } from "@/types/platform";
@@ -48,23 +52,32 @@ export default function ProvidersPage() {
 
   const [providerKey, setProviderKey] = useState("");
   const [profileName, setProfileName] = useState("");
-  const [apiKeyPlaceholder, setApiKeyPlaceholder] = useState("demo-••••••••-placeholder");
+  const [apiKeyInput, setApiKeyInput] = useState("");
   const [model, setModel] = useState("");
   const [voice, setVoice] = useState("");
   const [language, setLanguage] = useState("auto");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [status, setStatus] = useState<"active" | "inactive">("active");
   const [isDefault, setIsDefault] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const categoryCatalog = providers.filter((p) => p.category === activeTab);
   const categoryProfiles = providerProfiles.filter((p) => p.category === activeTab);
+
+  const closeModal = () => {
+    setModalOpen(false);
+    setApiKeyInput("");
+    setFormError(null);
+  };
 
   const openAddModal = () => {
     const first = categoryCatalog[0];
     setEditingProfile(null);
     setProviderKey(first?.key ?? "");
     setProfileName("");
-    setApiKeyPlaceholder("demo-••••••••-placeholder");
+    setApiKeyInput("");
+    setFormError(null);
     setModel(first?.supportedModels[0] ?? "");
     setVoice(first?.supportedVoices[0] ?? "");
     setLanguage(first?.supportedLanguages[0] ?? "auto");
@@ -78,7 +91,8 @@ export default function ProvidersPage() {
     setEditingProfile(prof);
     setProviderKey(prof.providerKey);
     setProfileName(prof.profileName);
-    setApiKeyPlaceholder(prof.maskedApiKey);
+    setApiKeyInput("");
+    setFormError(null);
     setModel(prof.model);
     setVoice(prof.voice);
     setLanguage(prof.language);
@@ -88,45 +102,61 @@ export default function ProvidersPage() {
     setModalOpen(true);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const validationErr = validateProviderCredentialInput({
+      isEditing: Boolean(editingProfile),
+      category: activeTab,
+      apiKey: apiKeyInput,
+    });
+    if (validationErr) {
+      setFormError(validationErr);
+      return;
+    }
+
     const matchedCatalog = categoryCatalog.find((p) => p.key === providerKey);
     const providerName = matchedCatalog?.name ?? providerKey;
-    // Never persist raw API keys in client state: always mask placeholder before storing.
-    const masked = apiKeyPlaceholder.includes("••")
-      ? apiKeyPlaceholder
-      : `${apiKeyPlaceholder.slice(0, 4) || "key_"}••••••••demo`;
+    const rawKey = apiKeyInput.trim();
+    // Clear transient credential input immediately before dispatching save request.
+    setApiKeyInput("");
+    setFormError(null);
+    setSaving(true);
 
-    if (editingProfile) {
-      updateProviderProfile(editingProfile.id, {
-        profileName: profileName.trim(),
-        maskedApiKey: masked,
-        model: model.trim(),
-        voice: voice.trim(),
-        language: language.trim(),
-        endpointUrl: endpointUrl.trim(),
-        status,
-      });
-      if (isDefault) {
-        setDefaultProviderProfile(activeTab, editingProfile.id);
+    try {
+      if (editingProfile) {
+        await updateProviderProfile(editingProfile.id, {
+          profileName: profileName.trim(),
+          ...(rawKey ? { apiKey: rawKey } : {}),
+          model: model.trim(),
+          voice: voice.trim(),
+          language: language.trim(),
+          endpointUrl: endpointUrl.trim(),
+          status,
+          isDefault,
+          extraSettings: editingProfile.extraSettings,
+        });
+      } else {
+        await addProviderProfile({
+          category: activeTab,
+          providerKey,
+          providerName,
+          profileName: profileName.trim(),
+          ...(rawKey ? { apiKey: rawKey } : {}),
+          model: model.trim(),
+          voice: voice.trim(),
+          language: language.trim(),
+          endpointUrl: endpointUrl.trim(),
+          status,
+          isDefault,
+          extraSettings: {},
+        });
       }
-    } else {
-      addProviderProfile({
-        category: activeTab,
-        providerKey,
-        providerName,
-        profileName: profileName.trim(),
-        maskedApiKey: masked,
-        model: model.trim(),
-        voice: voice.trim(),
-        language: language.trim(),
-        endpointUrl: endpointUrl.trim(),
-        status,
-        isDefault,
-        extraSettings: {},
-      });
+      setModalOpen(false);
+    } catch (err) {
+      setFormError(sanitizeProviderErrorMessage(err, rawKey));
+    } finally {
+      setSaving(false);
     }
-    setModalOpen(false);
   };
 
   const handleTest = async (id: string) => {
@@ -309,12 +339,17 @@ export default function ProvidersPage() {
       {/* Add / Edit Modal */}
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={closeModal}
         title={editingProfile ? "Edit Provider Configuration" : "Add Provider Configuration"}
-        subtitle="Masked API key placeholders only. Real secrets belong on the backend in Phase 3+."
+        subtitle="Credentials are transmitted once for server-side encryption and never stored in browser state."
         maxWidthClass="max-w-lg"
       >
-        <form onSubmit={handleSave} className="space-y-3 text-xs">
+        <form onSubmit={(e) => void handleSave(e)} className="space-y-3 text-xs">
+          {formError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {formError}
+            </div>
+          )}
           <label className="block">
             <span className="font-medium text-slate-700">Provider</span>
             <select
@@ -351,13 +386,34 @@ export default function ProvidersPage() {
           </label>
 
           <label className="block">
-            <span className="font-medium text-slate-700">API Key (Masked Placeholder)</span>
+            <span className="font-medium text-slate-700">
+              API Key
+              {!editingProfile && activeTab !== "telephony" ? " *" : ""}
+            </span>
             <input
               type="password"
-              value={apiKeyPlaceholder}
-              onChange={(e) => setApiKeyPlaceholder(e.target.value)}
+              autoComplete="new-password"
+              spellCheck={false}
+              required={!editingProfile && activeTab !== "telephony"}
+              placeholder={
+                editingProfile
+                  ? "Leave blank to retain saved credential"
+                  : "Enter provider API key"
+              }
+              value={apiKeyInput}
+              onChange={(e) => {
+                setApiKeyInput(e.target.value);
+                if (formError) setFormError(null);
+              }}
               className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 font-mono"
             />
+            <span className="mt-1 block text-[11px] text-slate-500">
+              {editingProfile
+                ? `Leave blank to retain the currently saved credential (${editingProfile.maskedApiKey}); enter a new key to rotate it.`
+                : activeTab === "telephony"
+                  ? "Optional auth token; encrypted server-side if provided."
+                  : "Required for LLM, STT, and TTS providers. Encrypted server-side before saving."}
+            </span>
           </label>
 
           <div className="grid grid-cols-2 gap-3">
@@ -428,16 +484,18 @@ export default function ProvidersPage() {
           <div className="flex justify-end gap-2 pt-3">
             <button
               type="button"
-              onClick={() => setModalOpen(false)}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-slate-700"
+              disabled={saving}
+              onClick={closeModal}
+              className="rounded-lg border border-slate-200 px-4 py-2 text-slate-700 disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="rounded-lg bg-[#0056d2] px-4 py-2 font-semibold text-white hover:bg-[#003e9c]"
+              disabled={saving}
+              className="rounded-lg bg-[#0056d2] px-4 py-2 font-semibold text-white hover:bg-[#003e9c] disabled:opacity-50"
             >
-              Save Profile
+              {saving ? "Saving..." : "Save Profile"}
             </button>
           </div>
         </form>

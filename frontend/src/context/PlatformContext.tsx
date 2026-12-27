@@ -6,7 +6,14 @@ import {
   getStudentMissingFieldsForSchema,
 } from "@/data/agentSchemas";
 import { backendApi, platformService, type BackendImportResponse } from "@/services/platformService";
+import {
+  buildCreateProviderPayload,
+  buildUpdateProviderPayload,
+  maskCredentialPreview,
+  sanitizeProviderErrorMessage,
+} from "@/lib/providerCredentials";
 import type {
+  AddProviderProfileInput,
   Agent,
   AgentStudentSchema,
   BillingSummary,
@@ -23,6 +30,7 @@ import type {
   ProviderProfile,
   Student,
   StudentImportPreviewResponse,
+  UpdateProviderProfilePatch,
   UsageRecord,
 } from "@/types/platform";
 
@@ -96,10 +104,8 @@ interface PlatformContextValue {
     agentKey?: string | null,
     updateExistingProfiles?: boolean
   ) => Promise<BackendImportResponse>;
-  addProviderProfile: (
-    profile: Omit<ProviderProfile, "id" | "lastTestedAt" | "lastTestResult">
-  ) => void;
-  updateProviderProfile: (id: string, patch: Partial<ProviderProfile>) => void;
+  addProviderProfile: (profile: AddProviderProfileInput) => Promise<void>;
+  updateProviderProfile: (id: string, patch: UpdateProviderProfilePatch) => Promise<void>;
   deleteProviderProfile: (id: string) => void;
   setDefaultProviderProfile: (category: ProviderCategory, id: string) => void;
   testProviderConnection: (id: string) => Promise<void>;
@@ -617,71 +623,88 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   );
 
   const addProviderProfile: PlatformContextValue["addProviderProfile"] = useCallback(
-    (profile) => {
+    async (profile) => {
       if (dataMode === "backend") {
-        void backendApi
-          .createProviderProfile({
-            name: profile.profileName,
-            provider_type: profile.category,
-            provider_name: profile.providerKey,
-            model_name: profile.model,
-            voice_name: profile.voice || null,
-            api_key: profile.maskedApiKey.includes("••") ? undefined : profile.maskedApiKey,
-            is_default: profile.isDefault,
-            is_active: profile.status === "active",
-            configuration: {
-              language: profile.language,
-              endpoint_url: profile.endpointUrl,
-            },
-          })
-          .then(() => backendApi.getProviderProfiles().then(setProviderProfiles))
-          .then(() =>
-            notify({
-              tone: "success",
-              title: "Provider profile persisted",
-              message: "Credentials encrypted via backend master key.",
-            })
-          )
-          .catch((err) =>
-            notify({
-              tone: "error",
-              title: "Provider save failed",
-              message: err instanceof Error ? err.message : "Error",
-            })
-          );
+        const apiPayload = buildCreateProviderPayload(profile);
+        try {
+          await backendApi.createProviderProfile(apiPayload);
+          const refreshed = await backendApi.getProviderProfiles();
+          setProviderProfiles(refreshed);
+          notify({
+            tone: "success",
+            title: "Provider profile persisted",
+            message: "Credentials encrypted via backend master key.",
+          });
+        } catch (err) {
+          const safeMsg = sanitizeProviderErrorMessage(err, profile.apiKey);
+          notify({
+            tone: "error",
+            title: "Provider save failed",
+            message: safeMsg,
+          });
+          throw new Error(safeMsg);
+        }
         return;
       }
 
+      const { apiKey: transientKey, maskedApiKey, ...safeFields } = profile;
       setProviderProfiles((prev) => [
         {
-          ...profile,
+          ...safeFields,
+          maskedApiKey:
+            maskedApiKey || maskCredentialPreview(transientKey),
           id: `prof_${profile.category}_${Date.now()}`,
           lastTestedAt: null,
           lastTestResult: null,
         },
         ...prev,
       ]);
+      notify({ tone: "success", title: "Provider profile added (Demo)" });
     },
     [dataMode, notify]
   );
 
-  const updateProviderProfile = useCallback(
-    (id: string, patch: Partial<ProviderProfile>) => {
+  const updateProviderProfile: PlatformContextValue["updateProviderProfile"] = useCallback(
+    async (id, patch) => {
       if (dataMode === "backend") {
-        void backendApi
-          .updateProviderProfile(id, {
-            name: patch.profileName,
-            model_name: patch.model,
-            voice_name: patch.voice,
-            is_active: patch.status ? patch.status === "active" : undefined,
-          })
-          .then(() => backendApi.getProviderProfiles().then(setProviderProfiles))
-          .then(() => notify({ tone: "success", title: "Provider updated" }));
+        const apiPayload = buildUpdateProviderPayload(patch);
+        try {
+          await backendApi.updateProviderProfile(id, apiPayload);
+          const refreshed = await backendApi.getProviderProfiles();
+          setProviderProfiles(refreshed);
+          notify({
+            tone: "success",
+            title: patch.apiKey?.trim()
+              ? "Provider updated & credential rotated"
+              : "Provider updated",
+          });
+        } catch (err) {
+          const safeMsg = sanitizeProviderErrorMessage(err, patch.apiKey);
+          notify({
+            tone: "error",
+            title: "Provider update failed",
+            message: safeMsg,
+          });
+          throw new Error(safeMsg);
+        }
         return;
       }
+
+      const { apiKey: transientKey, ...safePatch } = patch;
       setProviderProfiles((prev) =>
-        prev.map((p) => (p.id === id ? { ...p, ...patch } : p))
+        prev.map((p) => {
+          if (p.id !== id) return p;
+          return {
+            ...p,
+            ...safePatch,
+            maskedApiKey:
+              transientKey && transientKey.trim()
+                ? maskCredentialPreview(transientKey)
+                : p.maskedApiKey,
+          };
+        })
       );
+      notify({ tone: "success", title: "Provider updated (Demo)" });
     },
     [dataMode, notify]
   );
