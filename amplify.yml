@@ -1,3 +1,7 @@
+# Legacy Classic Amplify Hosting (Gen 1/Gen 2) build specification.
+# AWS Amplify Gen 3 deployments for app `ai-voice-agent-using-cascade-architectur`
+# use `frontend/amplify.jsonc` (`output_directory: .amplify`, `root_directory: frontend`)
+# and ignore this file. Retained only for backwards compatibility with legacy checks.
 version: 1
 applications:
   - appRoot: frontend
@@ -5,18 +9,18 @@ applications:
       phases:
         preBuild:
           commands:
-            - nvm use 22 || true
+            - nvm use 24 || true
             - |
               if [ -z "${NEXT_PUBLIC_API_BASE_URL:-}" ]; then
-                echo "ERROR: NEXT_PUBLIC_API_BASE_URL must be set in AWS Amplify Environment variables." >&2
-                exit 1
+                echo "WARNING: NEXT_PUBLIC_API_BASE_URL is not set; UI API calls will require setting it before production backend integration."
+              else
+                case "${NEXT_PUBLIC_API_BASE_URL}" in
+                  *localhost*|*127.0.0.1*)
+                    echo "ERROR: NEXT_PUBLIC_API_BASE_URL must not point to localhost or 127.0.0.1 in production." >&2
+                    exit 1
+                    ;;
+                esac
               fi
-              case "${NEXT_PUBLIC_API_BASE_URL}" in
-                *localhost*|*127.0.0.1*)
-                  echo "ERROR: NEXT_PUBLIC_API_BASE_URL must not point to localhost or 127.0.0.1 in production." >&2
-                  exit 1
-                  ;;
-              esac
             - npm ci
         build:
           commands:

@@ -1,0 +1,13 @@
+{
+  "name": "ai-voice-agent-using-cascade-architectur",
+  "env": {
+    "production": {},
+    "preview": {}
+  },
+  "deploy": {
+    "install": "npm install",
+    "build": "npx @aws-amplifygen3/adapter-nextjs",
+    "output_directory": ".amplify",
+    "root_directory": "frontend"
+  }
+}
