@@ -250,6 +250,19 @@ Launch an Ubuntu 24.04 LTS EC2 instance in **`ap-south-1` (Mumbai)** (`t4g.small
   docker compose --env-file .env.production -f docker-compose.prod.yml up -d backend_api
   ```
 
+### Agent Playground (Browser-Based Voice Testing) Note
+
+When updating an already-running EC2 deployment, re-sync `deploy/nginx.vobiz.prod.conf` from `deploy/nginx.vobiz.prod.conf.example` (replacing `api.your-domain.com` with your live backend hostname) so Nginx proxies `/api/v1/playground` and WebSocket `/ws/playground/` to `cv_voice_backend`:
+
+```bash
+cp deploy/nginx.vobiz.prod.conf.example deploy/nginx.vobiz.prod.conf
+sed -i 's/api.your-domain.com/YOUR_REAL_API_DOMAIN/g' deploy/nginx.vobiz.prod.conf
+docker compose --env-file .env.production -f docker-compose.prod.yml exec nginx nginx -t
+docker compose --env-file .env.production -f docker-compose.prod.yml exec nginx nginx -s reload
+```
+
+Ensure `backend/.env.production` includes `PLAYGROUND_ENABLED=true`, `PLAYGROUND_MAX_CONCURRENT_SESSIONS=2`, and `CORS_ORIGINS=https://ai-voice-agent-using-cascade-architectur.amplify.app` (without trailing slash) so browser WebSocket Origin checks succeed.
+
 ---
 
 ## 11. How to Check Deployment Health

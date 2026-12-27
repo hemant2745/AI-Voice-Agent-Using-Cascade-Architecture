@@ -171,10 +171,17 @@ export default function AgentsPage() {
 
             {/* Card Actions */}
             <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
+              <Link
+                href={`/playground?agent=${encodeURIComponent(agent.id)}`}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0056d2] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#003e9c]"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                Test Agent
+              </Link>
               <button
                 type="button"
                 onClick={() => setSelectedAgent(agent)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0056d2] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#003e9c]"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0056d2]/30 bg-[#0056d2]/5 px-3.5 py-2 text-xs font-semibold text-[#0056d2] hover:bg-[#0056d2]/10"
               >
                 <Eye className="h-3.5 w-3.5" />
                 View Details
@@ -382,6 +389,16 @@ export default function AgentsPage() {
                 </div>
               </div>
             </section>
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <Link
+                href={`/playground?agent=${encodeURIComponent(selectedAgent.id)}`}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0056d2] px-4 py-2 text-xs font-semibold text-white hover:bg-[#003e9c]"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                Launch Browser Test in Playground
+              </Link>
+            </div>
           </div>
         )}
       </Modal>

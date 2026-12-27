@@ -425,3 +425,58 @@ export interface PlatformSettings {
   concurrencyPlaceholderLimit: number | null;
   concurrencyNote: string;
 }
+
+export interface PlaygroundSessionCreatePayload {
+  agent_id?: string | null;
+  agent_key?: string | null;
+  student_data: Record<string, unknown>;
+  llm_profile_id?: string | null;
+  stt_profile_id?: string | null;
+  tts_profile_id?: string | null;
+  prompt_id?: string | null;
+  prompt_version_id?: string | null;
+}
+
+export interface PlaygroundSessionResponse {
+  session_id: string;
+  ws_url: string;
+  ws_token: string;
+  expires_in_seconds: number;
+  max_session_seconds: number;
+  sample_rate_hz: number;
+  frame_duration_ms: number;
+  agent_id: string;
+  agent_key: string;
+  agent_display_name: string;
+  normalized_student: Record<string, unknown>;
+  active_session_count: number;
+  max_concurrent_sessions: number;
+}
+
+export type PlaygroundConnectionStatus =
+  | "idle"
+  | "requesting_mic"
+  | "connecting"
+  | "connected"
+  | "ending"
+  | "ended"
+  | "error";
+
+export type PlaygroundAgentState =
+  | "idle"
+  | "listening"
+  | "speaking"
+  | "interrupted";
+
+export interface PlaygroundTranscriptItem {
+  id: string;
+  turnNumber: number;
+  speaker: string;
+  text: string;
+  workflowStage: string | null;
+  responseSource: string;
+  interrupted: boolean;
+  privacyBlocked: boolean;
+  timestampMs: number;
+}
+

@@ -16,6 +16,7 @@ import {
   LayoutDashboard,
   Menu,
   Megaphone,
+  Mic,
   Moon,
   RefreshCw,
   Settings,
@@ -36,6 +37,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { label: "Dashboard", href: "/", icon: LayoutDashboard },
   { label: "AI Agents", href: "/agents", icon: Bot },
+  { label: "Agent Playground", href: "/playground", icon: Mic },
   { label: "Calling Campaigns", href: "/campaigns", icon: Megaphone },
   { label: "Student Data", href: "/students", icon: Users },
   { label: "Provider Settings", href: "/providers", icon: Cpu },
@@ -48,6 +50,7 @@ const NAV_ITEMS: NavItem[] = [
 const ROUTE_TITLES: Record<string, { title: string; breadcrumb: string }> = {
   "/": { title: "Dashboard", breadcrumb: "Overview" },
   "/agents": { title: "AI Agents", breadcrumb: "Agents / Production Catalog" },
+  "/playground": { title: "Agent Playground", breadcrumb: "Voice Lab / Browser Testing" },
   "/campaigns": { title: "Calling Campaigns", breadcrumb: "Campaigns / Outbound Operations" },
   "/students": { title: "Student Data", breadcrumb: "Students / Agent-Aware Registry" },
   "/providers": { title: "Provider Settings", breadcrumb: "Infrastructure / LLM, STT, TTS & Telephony" },

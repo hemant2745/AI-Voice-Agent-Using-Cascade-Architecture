@@ -14,6 +14,7 @@ from app.api.v1 import (
     calls,
     campaigns,
     health,
+    playground,
     prompts,
     providers,
     settings as settings_router,
@@ -26,6 +27,7 @@ from app.core.logging import configure_backend_logging
 from app.core.redis_client import RedisManager
 from app.core.security import CredentialEncryptor, redact_sensitive_text
 from app.services.agent_discovery import sync_discovered_agents_and_defaults
+from app.api.v1.playground import get_or_init_playground_manager
 from app.api.v1.telephony import get_or_init_telephony_registry
 from app.workers.runner import build_concurrent_campaign_worker
 
@@ -52,6 +54,9 @@ def create_app(custom_settings: BackendSettings | None = None) -> FastAPI:
         app.state.redis_manager = redis_mgr
         app.state.encryptor = encryptor
         registry = get_or_init_telephony_registry(app, app_settings)
+        playground_manager = get_or_init_playground_manager(
+            app, settings=app_settings, encryptor=encryptor
+        )
 
         db_ok, db_detail = await db_mgr.check_health()
         redis_ok, redis_detail = await redis_mgr.check_health()
@@ -342,6 +347,13 @@ def create_app(custom_settings: BackendSettings | None = None) -> FastAPI:
                     "shutdown_timeout_stuck" if worker_still_pending else "stopped"
                 )
                 try:
+                    await playground_manager.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Playground manager shutdown warning: %s",
+                        redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
+                    )
+                try:
                     await redis_mgr.close()
                 finally:
                     await db_mgr.dispose()
@@ -371,6 +383,7 @@ def create_app(custom_settings: BackendSettings | None = None) -> FastAPI:
     app.include_router(billing.router)
     app.include_router(settings_router.router)
     app.include_router(telephony.router)
+    app.include_router(playground.router)
 
     return app
 

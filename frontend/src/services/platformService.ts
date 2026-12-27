@@ -17,6 +17,8 @@ import type {
   CampaignStudentsValidateResponse,
   DateRangePreset,
   PlatformSettings,
+  PlaygroundSessionCreatePayload,
+  PlaygroundSessionResponse,
   Prompt,
   Provider,
   ProviderCategory,
@@ -854,6 +856,23 @@ export const backendApi = {
         calling_window_end: patch.callingWindowEnd || "20:00",
         concurrency_status: "not_configured",
       }),
+    });
+  },
+
+  async createPlaygroundSession(
+    payload: PlaygroundSessionCreatePayload
+  ): Promise<PlaygroundSessionResponse> {
+    return apiRequest<PlaygroundSessionResponse>("/api/v1/playground/sessions", {
+      method: "POST",
+      timeoutMs: 15000,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deletePlaygroundSession(sessionId: string): Promise<void> {
+    await apiRequest(`/api/v1/playground/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      timeoutMs: 5000,
     });
   },
 };

@@ -73,6 +73,14 @@ class BackendSettings(BaseSettings):
     db_max_overflow: int = Field(default=5, ge=0)
     db_pool_timeout_seconds: float = Field(default=30.0, ge=1.0)
 
+    # Agent Playground (browser-based live voice testing; independent of Vobiz telephony)
+    playground_enabled: bool = True
+    playground_max_concurrent_sessions: int = Field(default=2, ge=1, le=10)
+    playground_max_session_seconds: int = Field(default=600, ge=30, le=3600)
+    playground_stream_token_ttl_seconds: int = Field(default=120, ge=15, le=600)
+    playground_sample_rate_hz: int = Field(default=16000, ge=8000, le=48000)
+    playground_access_token: str = ""
+
     # Stage 5 Telephony (strictly disabled by default; requires explicit approval & KYC)
     telephony_enabled: bool = False
     vobiz_api_base_url: str = "https://api.vobiz.ai/api/v1"

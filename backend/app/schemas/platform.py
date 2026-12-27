@@ -467,3 +467,37 @@ class PlatformSettingsPayload(BaseModel):
     calling_window_start: str = "09:30"
     calling_window_end: str = "20:00"
     concurrency_status: str = "not_configured"
+
+
+class PlaygroundSessionCreateRequest(BaseModel):
+    agent_id: str | None = None
+    agent_key: str | None = None
+    student_data: dict[str, Any] = Field(default_factory=dict)
+    llm_profile_id: UUID | None = None
+    stt_profile_id: UUID | None = None
+    tts_profile_id: UUID | None = None
+    prompt_id: UUID | None = None
+    prompt_version_id: UUID | None = None
+
+
+class PlaygroundSessionCreateResponse(BaseModel):
+    session_id: str
+    ws_url: str
+    ws_token: str
+    expires_in_seconds: int
+    max_session_seconds: int
+    sample_rate_hz: int
+    frame_duration_ms: int
+    agent_id: str
+    agent_key: str
+    agent_display_name: str
+    normalized_student: dict[str, Any]
+    active_session_count: int
+    max_concurrent_sessions: int
+
+
+class PlaygroundSessionDeleteResponse(BaseModel):
+    session_id: str
+    closed: bool
+    detail: str
+
