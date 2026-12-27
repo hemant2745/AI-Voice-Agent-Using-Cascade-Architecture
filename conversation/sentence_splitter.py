@@ -6,6 +6,8 @@ from security.normalization import METADATA_TAG_RE, strip_and_parse_workflow_met
 
 _METADATA_OPEN = "[WORKFLOW_STATE]"
 _SENTENCE_TERMINATORS = frozenset({"।", "॥", ".", "?", "!"})
+_IMMEDIATE_TERMINATORS = frozenset({"।", "॥", "?", "!"})
+_CLOSING_QUOTES = frozenset({'"', "'", "”", "’"})
 _SOFT_BREAK_PUNCTUATION = frozenset({",", ";", "—", "–", ":"})
 _ABBREVIATIONS = frozenset(
     {
@@ -23,8 +25,59 @@ _ABBREVIATIONS = frozenset(
         "i.e",
         "etc",
         "vs",
+        "b.tech",
+        "m.tech",
+        "ph.d",
     }
 )
+
+
+def _quote_state_at(text: str, end_exclusive: int) -> tuple[bool, bool, bool]:
+    """Return `(straight_double_open, curly_double_open, single_quote_open)` over `text[:end_exclusive]`."""
+    straight_double_open = False
+    curly_double_depth = 0
+    single_open = False
+    curly_single_depth = 0
+
+    for idx in range(min(end_exclusive, len(text))):
+        ch = text[idx]
+        if ch == '"':
+            straight_double_open = not straight_double_open
+        elif ch == "“":
+            curly_double_depth += 1
+        elif ch == "”":
+            if curly_double_depth > 0:
+                curly_double_depth -= 1
+        elif ch == "‘":
+            curly_single_depth += 1
+        elif ch == "’":
+            # Only close an explicit opening single quote; avoid treating English apostrophes as quotes.
+            if curly_single_depth > 0 and not (idx > 0 and text[idx - 1].isalnum()):
+                curly_single_depth -= 1
+        elif ch == "'":
+            if single_open:
+                # Internal apostrophes inside contractions (don't/I'm) do not close/open quotes.
+                if not (
+                    idx > 0
+                    and idx + 1 < len(text)
+                    and text[idx - 1].isalnum()
+                    and text[idx + 1].isalnum()
+                ):
+                    single_open = False
+            else:
+                if not (idx > 0 and text[idx - 1].isalnum()):
+                    single_open = True
+
+    return (
+        straight_double_open,
+        curly_double_depth > 0,
+        single_open or curly_single_depth > 0,
+    )
+
+
+def _has_unclosed_quote(text: str, end_exclusive: int) -> bool:
+    """Return True when `text[:end_exclusive]` is inside an open quotation."""
+    return any(_quote_state_at(text, end_exclusive))
 
 
 def _preceding_abbrev_token(text: str, dot_index: int) -> str:
@@ -100,27 +153,68 @@ class IncrementalSentenceSplitter:
             return partial_idx
         return len(self._buffer)
 
-    def _is_sentence_boundary(self, text: str, idx: int) -> bool:
-        """Return True when `text[idx]` is a valid end-of-sentence terminator."""
+    def _hard_boundary_split_end(self, text: str, idx: int) -> int | None:
+        """Return exclusive split end index if `text[idx]` completes a sentence, else None."""
         ch = text[idx]
         if ch not in _SENTENCE_TERMINATORS:
-            return False
-
-        # Require trailing whitespace so decimals, domains, ellipses, and
-        # mid-token chunk boundaries are not split prematurely.
-        if idx + 1 >= len(text) or not text[idx + 1].isspace():
-            return False
+            return None
 
         if ch == ".":
+            # Require trailing whitespace so decimals, domains, ellipses, and
+            # mid-token chunk boundaries are not split prematurely.
+            if idx + 1 >= len(text) or not text[idx + 1].isspace():
+                return None
             if idx > 0 and text[idx - 1] == ".":
-                return False
-            if idx > 0 and text[idx - 1].isdigit() and idx + 1 < len(text) and text[idx + 1].isdigit():
-                return False
+                return None
+            if (
+                idx > 0
+                and text[idx - 1].isdigit()
+                and idx + 1 < len(text)
+                and text[idx + 1].isdigit()
+            ):
+                return None
             token = _preceding_abbrev_token(text, idx)
             if token in _ABBREVIATIONS:
-                return False
+                return None
+            if _has_unclosed_quote(text, idx + 1):
+                return None
+            return idx + 1
 
-        return True
+        # Unambiguous non-ASCII/question/exclamation terminators ('।', '॥', '?', '!')
+        end_idx = idx + 1
+        while end_idx < len(text) and text[end_idx] in _IMMEDIATE_TERMINATORS:
+            end_idx += 1
+
+        # Consume any closing quotation marks that immediately close an open quote.
+        while end_idx < len(text) and text[end_idx] in _CLOSING_QUOTES:
+            st_dbl, cu_dbl, sgl = _quote_state_at(text, end_idx)
+            nxt = text[end_idx]
+            if (
+                (nxt == '"' and st_dbl)
+                or (nxt == "”" and cu_dbl)
+                or (nxt in ("'", "’") and sgl)
+            ):
+                end_idx += 1
+            else:
+                break
+
+        if _has_unclosed_quote(text, end_idx):
+            return None
+
+        if end_idx < len(text) and not text[end_idx].isspace():
+            return None
+
+        # Never split inside a URL token before query parameters (e.g. 'https://site?id=1').
+        prefix = text[: idx + 1].rstrip()
+        last_token = prefix.rsplit(None, 1)[-1].lower() if prefix else ""
+        if "://" in last_token or last_token.startswith("www."):
+            return None
+
+        return end_idx
+
+    def _is_sentence_boundary(self, text: str, idx: int) -> bool:
+        """Return True when `text[idx]` is a valid end-of-sentence terminator."""
+        return self._hard_boundary_split_end(text, idx) is not None
 
     def _find_max_length_split(self, text: str) -> int | None:
         """Find a word-safe split index when `text` exceeds `max_chars`."""
@@ -165,16 +259,19 @@ class IncrementalSentenceSplitter:
                 and self._first_chunk_soft_split_min_chars is not None
             )
             for idx in range(len(safe_prefix)):
-                is_hard = self._is_sentence_boundary(safe_prefix, idx)
+                hard_end = self._hard_boundary_split_end(safe_prefix, idx)
+                is_hard = hard_end is not None
                 is_first_soft = (
                     allow_first_soft
                     and safe_prefix[idx] in _SOFT_BREAK_PUNCTUATION
                     and idx + 1 < len(safe_prefix)
                     and safe_prefix[idx + 1].isspace()
+                    and not _has_unclosed_quote(safe_prefix, idx + 1)
                 )
                 if not (is_hard or is_first_soft):
                     continue
-                candidate = safe_prefix[: idx + 1].strip()
+                candidate_end = hard_end if hard_end is not None else (idx + 1)
+                candidate = safe_prefix[:candidate_end].strip()
                 req_chars = (
                     self._first_chunk_soft_split_min_chars
                     if is_first_soft and not is_hard
@@ -185,7 +282,7 @@ class IncrementalSentenceSplitter:
                     and len(candidate) >= req_chars
                     and len(candidate.split()) >= self._min_words
                 ):
-                    split_at = idx + 1
+                    split_at = candidate_end
                     break
 
             if split_at is None and len(safe_prefix.lstrip()) > self._max_chars:

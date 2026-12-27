@@ -38,7 +38,8 @@
     "eligibility_rule": "working_diploma_holders",
     "max_history_turns": 8,
     "stage_1b_fast_reply": "मैं सारा बात कर रही हूँ College Vidya से। आप Diploma Holders of India Telegram group के member हैं? क्या दो मिनट बात हो सकती है?",
-    "stage_2_fast_reply": "हमारी Diploma Holders of India community में एक हज़ार से ज़्यादा students जुड़े हैं, जहाँ job updates और guidance मिलती है। हमारे senior mentors आपको free one-to-one mentorship session देते हैं, जो सही guidance से आपकी career direction और life में बड़ा बदलाव ला सकता है, क्योंकि वे overall industry scenario और job options available समझाते हैं ताकि आपको better job opportunities मिलें। तो क्या आप इस free one-to-one mentorship session के लिए interested हैं?",
+    "stage_2_fast_reply": "Diploma Holders of India में एक हज़ार से ज़्यादा students को daily job updates मिलती हैं। हमारे senior counselors free one-to-one mentorship session में आपके लिए active job roles और practical skills clear करते हैं, ताकि आपको better job opportunities मिलें। क्या आप ये free session लेना चाहेंगे?",
+    "stage_3_fast_reply": "बहुत बढ़िया! चलिए, आपकी profile के बारे में कुछ छोटी-छोटी details समझ लेते हैं। क्या आपने अपना diploma complete कर लिया है?",
     "max_call_attempts": 3,
     "retry_window_days": 7,
     "enable_post_call_summary_llm": true

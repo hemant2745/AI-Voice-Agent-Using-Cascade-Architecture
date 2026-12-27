@@ -12,6 +12,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from dotenv import dotenv_values
+
 from config.settings import (
     BASE_DIR,
     DEFAULT_AGENT_NAME,
@@ -46,6 +48,7 @@ ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
         "accepts_student_file",
         "role_adapter",
         "proactive_opening",
+        "require_identity_verification",
         "llm_provider",
         "llm_model",
         "llm_timeout_seconds",
@@ -98,6 +101,7 @@ class AgentProfile:
     accepts_student_file: bool = False
     role_adapter: str | None = None
     proactive_opening: bool = False
+    require_identity_verification: bool = True
     llm_provider: str | None = None
     llm_model: str | None = None
     llm_timeout_seconds: float | None = None
@@ -172,6 +176,10 @@ class AgentProfile:
             raise ConfigurationError("Agent profile 'accepts_student_file' must be a boolean.")
         if not isinstance(self.proactive_opening, bool):
             raise ConfigurationError("Agent profile 'proactive_opening' must be a boolean.")
+        if not isinstance(self.require_identity_verification, bool):
+            raise ConfigurationError(
+                "Agent profile 'require_identity_verification' must be a boolean."
+            )
 
         cleaned_adapter = _clean_optional_str(self.role_adapter, "role_adapter")
         object.__setattr__(
@@ -371,19 +379,25 @@ class AgentRegistry:
     lookup: Mapping[str, DiscoveredAgentProfile]
     choices: tuple[str, ...]
     default_agent_id: str = DEFAULT_AGENT_ID
+    folder_errors: Mapping[str, ConfigurationError] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def resolve(self, name_or_alias: str | None) -> DiscoveredAgentProfile:
         """Resolve an agent ID or alias (defaulting to `default_agent_id`)."""
         raw = (name_or_alias or "").strip()
         key = raw.lower() if raw else self.default_agent_id.lower()
         entry = self.lookup.get(key)
-        if entry is None:
-            valid = ", ".join(self.choices) if self.choices else "<none>"
-            raise ConfigurationError(
-                f"Unknown agent '{name_or_alias}'. Available agents/aliases: {valid}. "
-                "Or provide '--agent-profile <path>'."
-            )
-        return entry
+        if entry is not None:
+            return entry
+        folder_err = self.folder_errors.get(key)
+        if folder_err is not None:
+            raise folder_err
+        valid = ", ".join(self.choices) if self.choices else "<none>"
+        raise ConfigurationError(
+            f"Unknown agent '{name_or_alias}'. Available agents/aliases: {valid}. "
+            "Or provide '--agent-profile <path>'."
+        )
 
 
 @dataclass(frozen=True)
@@ -626,6 +640,7 @@ def apply_agent_profile_to_settings(
         "agent_accepts_student_file": profile.accepts_student_file,
         "agent_role_adapter": profile.role_adapter,
         "agent_proactive_opening": effective_proactive,
+        "agent_require_identity_verification": profile.require_identity_verification,
         "agent_max_output_tokens": effective_max_tokens,
     }
     if profile.llm_provider is not None:
@@ -781,6 +796,16 @@ def parse_agent_profile_payload(
             f"Agent profile 'proactive_opening' in '{source_label}' must be a boolean."
         )
 
+    raw_require_id = payload.get("require_identity_verification")
+    if raw_require_id is None:
+        require_identity_verification = True
+    elif isinstance(raw_require_id, bool):
+        require_identity_verification = raw_require_id
+    else:
+        raise ConfigurationError(
+            f"Agent profile 'require_identity_verification' in '{source_label}' must be a boolean."
+        )
+
     raw_summary_prompt = payload.get("summary_prompt")
     if raw_summary_prompt is None:
         summary_prompt_val: str | None = None
@@ -829,6 +854,7 @@ def parse_agent_profile_payload(
         accepts_student_file=accepts_student_file,
         role_adapter=_clean_optional_str(payload.get("role_adapter"), "role_adapter"),
         proactive_opening=proactive_opening,
+        require_identity_verification=require_identity_verification,
         llm_provider=_clean_optional_str(payload.get("llm_provider"), "llm_provider"),
         llm_model=_clean_optional_str(payload.get("llm_model"), "llm_model"),
         llm_timeout_seconds=timeout_val,
@@ -879,12 +905,264 @@ def load_agent_profile_from_file(
     )
 
 
+_ENV_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
+_ENV_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
+
+
+def _parse_env_bool(raw: str, *, key_name: str, source_label: Path | str) -> bool:
+    cleaned = raw.strip().lower()
+    if cleaned in _ENV_TRUE_VALUES:
+        return True
+    if cleaned in _ENV_FALSE_VALUES:
+        return False
+    raise ConfigurationError(
+        f"Invalid boolean value '{raw}' for '{key_name}' in '{source_label}'. Use 'true' or 'false'."
+    )
+
+
+def _parse_env_list(raw: str, *, key_name: str, source_label: Path | str) -> list[str]:
+    cleaned = raw.strip()
+    if not cleaned:
+        return []
+    if cleaned.startswith("["):
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ConfigurationError(
+                f"Invalid JSON list for '{key_name}' in '{source_label}': {exc}"
+            ) from exc
+        if not isinstance(parsed, list):
+            raise ConfigurationError(
+                f"Agent profile '{key_name}' in '{source_label}' must be a list of strings."
+            )
+        return parsed
+    return [part.strip() for part in cleaned.split(",") if part.strip()]
+
+
+def _resolve_folder_asset_path(
+    raw_path: str,
+    *,
+    folder_dir: Path,
+    base_dir: Path,
+) -> Path:
+    candidate = Path(raw_path.strip())
+    if candidate.is_absolute():
+        return candidate.resolve()
+    in_folder = (folder_dir / candidate).resolve()
+    if in_folder.exists():
+        return in_folder
+    in_base = (base_dir / candidate).resolve()
+    if in_base.exists():
+        return in_base
+    return in_folder
+
+
+def parse_agent_folder(
+    folder_path: Path | str,
+    *,
+    base_dir: Path = BASE_DIR,
+) -> AgentProfile:
+    """Parse and validate a folder-based agent (`prompt.md`, `agent.env`, optional `summary.md`)."""
+    raw = str(folder_path).strip()
+    if not raw:
+        raise ConfigurationError("Agent folder path must not be empty.")
+    candidate = Path(raw)
+    resolved_dir = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+
+    if not resolved_dir.exists():
+        raise ConfigurationError(f"Agent folder not found: '{resolved_dir}'.")
+    if not resolved_dir.is_dir():
+        raise ConfigurationError(f"Agent folder path is not a directory: '{resolved_dir}'.")
+
+    env_path = resolved_dir / "agent.env"
+    if not env_path.exists():
+        raise ConfigurationError(
+            f"Missing required 'agent.env' in agent folder '{resolved_dir}'."
+        )
+    if not env_path.is_file():
+        raise ConfigurationError(
+            f"Expected 'agent.env' to be a file in agent folder '{resolved_dir}'."
+        )
+
+    try:
+        env_path.read_text(encoding="utf-8")
+        raw_env = dotenv_values(env_path, encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigurationError(
+            f"Unable to read agent env file '{env_path}': {exc}"
+        ) from exc
+
+    allowed_sorted = sorted(ALLOWED_PROFILE_KEYS)
+    normalized_env: dict[str, str] = {}
+    unknown_keys: list[str] = []
+    for raw_key, raw_val in raw_env.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            continue
+        lowered = raw_key.strip().lower()
+        if lowered not in ALLOWED_PROFILE_KEYS:
+            suggestion = difflib.get_close_matches(lowered, allowed_sorted, n=1, cutoff=0.6)
+            if suggestion:
+                unknown_keys.append(
+                    f"'{raw_key}' (did you mean '{suggestion[0].upper()}'?)"
+                )
+            else:
+                unknown_keys.append(f"'{raw_key}'")
+            continue
+        if lowered in normalized_env:
+            raise ConfigurationError(
+                f"Duplicate key '{raw_key}' in '{env_path}'."
+            )
+        if raw_val is not None:
+            normalized_env[lowered] = raw_val
+
+    if unknown_keys:
+        raise ConfigurationError(
+            f"Unknown key(s) in agent env '{env_path}': {', '.join(sorted(unknown_keys))}. "
+            "(API keys must stay in the root .env file.)"
+        )
+
+    payload: dict[str, Any] = {}
+    payload["agent_id"] = (normalized_env.get("agent_id") or "").strip() or resolved_dir.name
+    raw_agent_name = (normalized_env.get("agent_name") or "").strip()
+    if not raw_agent_name:
+        raise ConfigurationError(
+            f"Missing required 'AGENT_NAME' in '{env_path}'."
+        )
+    payload["agent_name"] = raw_agent_name
+    payload["role_adapter"] = (normalized_env.get("role_adapter") or "").strip() or "generic"
+
+    raw_prompt_override = (normalized_env.get("prompt_path") or "").strip()
+    if raw_prompt_override:
+        resolved_prompt = _resolve_folder_asset_path(
+            raw_prompt_override,
+            folder_dir=resolved_dir,
+            base_dir=base_dir,
+        )
+    else:
+        resolved_prompt = (resolved_dir / "prompt.md").resolve()
+    load_agent_prompt(resolved_prompt, base_dir=base_dir)
+    payload["prompt_path"] = str(resolved_prompt)
+
+    raw_summary_override = (normalized_env.get("summary_prompt") or "").strip()
+    if raw_summary_override:
+        resolved_summary = _resolve_folder_asset_path(
+            raw_summary_override,
+            folder_dir=resolved_dir,
+            base_dir=base_dir,
+        )
+        resolve_summary_prompt_path(
+            resolved_summary,
+            base_dir=base_dir,
+            agent_id=payload["agent_id"],
+        )
+        load_agent_prompt(resolved_summary, base_dir=base_dir)
+        payload["summary_prompt"] = str(resolved_summary)
+    else:
+        default_summary = (resolved_dir / "summary.md").resolve()
+        if default_summary.exists():
+            resolve_summary_prompt_path(
+                default_summary,
+                base_dir=base_dir,
+                agent_id=payload["agent_id"],
+            )
+            load_agent_prompt(default_summary, base_dir=base_dir)
+            payload["summary_prompt"] = str(default_summary)
+
+    for str_key in (
+        "mode_label",
+        "opening_greeting",
+        "fallback_opening_greeting",
+        "summary_schema",
+        "llm_provider",
+        "llm_model",
+        "stt_model",
+        "stt_language",
+        "tts_model",
+        "tts_speaker",
+        "tts_language_mode",
+    ):
+        val = normalized_env.get(str_key)
+        if val is not None and val.strip():
+            payload[str_key] = val.strip()
+
+    for list_key in ("aliases", "context_fields", "close_on"):
+        if list_key in normalized_env and normalized_env[list_key].strip():
+            payload[list_key] = _parse_env_list(
+                normalized_env[list_key],
+                key_name=list_key.upper(),
+                source_label=env_path,
+            )
+
+    for bool_key in (
+        "accepts_student_file",
+        "proactive_opening",
+        "require_identity_verification",
+    ):
+        val = normalized_env.get(bool_key)
+        if val is not None and val.strip():
+            payload[bool_key] = _parse_env_bool(
+                val,
+                key_name=bool_key.upper(),
+                source_label=env_path,
+            )
+
+    for float_key in ("llm_timeout_seconds", "tts_pace", "silence_timeout_seconds"):
+        val = normalized_env.get(float_key)
+        if val is not None and val.strip():
+            try:
+                payload[float_key] = float(val.strip())
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"Agent profile '{float_key.upper()}' in '{env_path}' must be a number."
+                ) from exc
+
+    if "max_output_tokens" in normalized_env and normalized_env["max_output_tokens"].strip():
+        raw_int = normalized_env["max_output_tokens"].strip()
+        try:
+            payload["max_output_tokens"] = int(raw_int)
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"Agent profile 'MAX_OUTPUT_TOKENS' in '{env_path}' must be a positive integer."
+            ) from exc
+
+    if "runtime_metadata" in normalized_env and normalized_env["runtime_metadata"].strip():
+        try:
+            meta_obj = json.loads(normalized_env["runtime_metadata"].strip())
+        except json.JSONDecodeError as exc:
+            raise ConfigurationError(
+                f"Invalid JSON in 'RUNTIME_METADATA' in '{env_path}': {exc}"
+            ) from exc
+        if not isinstance(meta_obj, dict):
+            raise ConfigurationError(
+                f"'RUNTIME_METADATA' in '{env_path}' must be a JSON object."
+            )
+        payload["runtime_metadata"] = meta_obj
+
+    profile = parse_agent_profile_payload(payload, source_label=env_path)
+    return validate_agent_profile(profile, base_dir=base_dir)
+
+
+def load_agent_profile_from_folder(
+    folder_path: Path | str,
+    *,
+    base_settings: Settings,
+    base_dir: Path = BASE_DIR,
+) -> LoadedAgentProfile:
+    """Load, validate, and resolve a folder-based `AgentProfile`."""
+    profile = parse_agent_folder(folder_path, base_dir=base_dir)
+    return load_agent_profile(
+        profile,
+        base_settings=base_settings,
+        base_dir=base_dir,
+    )
+
+
 def discover_agent_profiles(
     agents_dir: Path | str = DEFAULT_AGENTS_DIR,
     *,
     base_dir: Path = BASE_DIR,
 ) -> AgentRegistry:
-    """Discover, validate, and index every `*.json` agent profile in `agents_dir`."""
+    """Discover, validate, and index `*.json` and folder agent profiles in `agents_dir`."""
     candidate = Path(agents_dir)
     resolved_dir = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
     if not resolved_dir.exists():
@@ -893,15 +1171,24 @@ def discover_agent_profiles(
         raise ConfigurationError(f"Agents path is not a directory: '{resolved_dir}'.")
 
     json_paths = sorted(resolved_dir.glob("*.json"))
-    if not json_paths:
+    folder_paths = sorted(
+        (
+            entry
+            for entry in resolved_dir.iterdir()
+            if entry.is_dir() and not entry.name.startswith(("_", "."))
+        ),
+        key=lambda p: p.name.lower(),
+    )
+    if not json_paths and not folder_paths:
         raise ConfigurationError(
-            f"No agent profile JSON files found in '{resolved_dir}'."
+            f"No agent profile JSON files or agent folders found in '{resolved_dir}'."
         )
 
     profiles_by_id: dict[str, DiscoveredAgentProfile] = {}
     lookup: dict[str, DiscoveredAgentProfile] = {}
     owner_paths: dict[str, Path] = {}
     choices: list[str] = []
+    folder_errors: dict[str, ConfigurationError] = {}
 
     for profile_path in json_paths:
         try:
@@ -940,10 +1227,51 @@ def discover_agent_profiles(
             owner_paths[alias_key] = profile_path
             choices.append(alias)
 
+    for folder_dir in folder_paths:
+        folder_key = folder_dir.name.strip().lower()
+        try:
+            profile = parse_agent_folder(folder_dir, base_dir=base_dir)
+            id_key = profile.agent_id.strip().lower()
+            if id_key in profiles_by_id:
+                raise ConfigurationError(
+                    f"Duplicate agent_id '{profile.agent_id}' found in '{owner_paths[id_key]}' and '{folder_dir}'."
+                )
+            if id_key in lookup:
+                raise ConfigurationError(
+                    f"Agent ID '{profile.agent_id}' in '{folder_dir}' conflicts with an alias in '{owner_paths[id_key]}'."
+                )
+            for alias in profile.aliases:
+                alias_key = alias.strip().lower()
+                if alias_key in lookup:
+                    raise ConfigurationError(
+                        f"Duplicate agent alias '{alias}' in '{folder_dir}' conflicts with '{owner_paths[alias_key]}'."
+                    )
+        except ConfigurationError as exc:
+            logger.error("Skipping broken agent folder '%s': %s", folder_dir, exc)
+            if folder_key not in lookup:
+                folder_errors[folder_key] = exc
+            continue
+
+        entry = DiscoveredAgentProfile(profile=profile, path=folder_dir)
+        profiles_by_id[id_key] = entry
+        lookup[id_key] = entry
+        owner_paths[id_key] = folder_dir
+        choices.append(profile.agent_id)
+
+        for alias in profile.aliases:
+            alias_key = alias.strip().lower()
+            lookup[alias_key] = entry
+            owner_paths[alias_key] = folder_dir
+            choices.append(alias)
+
+    if not profiles_by_id and folder_errors:
+        raise next(iter(folder_errors.values()))
+
     return AgentRegistry(
         profiles_by_id=MappingProxyType(profiles_by_id),
         lookup=MappingProxyType(lookup),
         choices=tuple(choices),
+        folder_errors=MappingProxyType(folder_errors),
     )
 
 
@@ -1087,7 +1415,10 @@ def apply_context_to_settings(
     opening_template = getattr(settings, "agent_opening_greeting", None)
     if isinstance(opening_template, str) and opening_template.strip():
         role_adapter = getattr(settings, "agent_role_adapter", None)
-        if role_adapter == "pre_counselling":
+        require_verification = bool(
+            getattr(settings, "agent_require_identity_verification", True)
+        )
+        if role_adapter == "pre_counselling" or not require_verification:
             greeting_values = merged_meta
         else:
             greeting_values = {

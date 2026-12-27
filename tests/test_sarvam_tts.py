@@ -412,10 +412,18 @@ def test_pipeline_gemini_tts_sequential_turns_and_error_resilience(
                 forwarded_to_stt.append(chunk)
 
         async def receive_transcripts(self, on_event: Any) -> None:
-            for ev in stt_events:
-                on_event(ev)
+            on_event(stt_events[0])
+            while "play_end:1" not in timeline:
                 await asyncio.sleep(0.01)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.02)
+            on_event(stt_events[1])
+            while "tts:2" not in timeline:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)
+            on_event(stt_events[2])
+            while "play_end:3" not in timeline:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
             raise asyncio.CancelledError
 
         async def close(self) -> None:
@@ -492,3 +500,419 @@ def test_tts_synthesize_expands_weekday_abbreviations(tmp_path: Path) -> None:
     res = asyncio.run(tts.synthesize("Mentor available Mon-Sat 10 AM - 7 PM.", turn_id=1))
     assert res is not None
     assert sent_texts == ["Mentor available Monday to Saturday 10 AM - 7 PM."]
+
+
+_TURN_5_REPLY = "Haan ji Aarav ji, પૂછીye, aapka kya question hai?"
+_TURN_6_REPLY = (
+    "Haan ji, Aarav ji, aapka jo bhi question hai, aap bina kisi hesitate ke pooch sakte hain!"
+)
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_lang", "expected_text"),
+    [
+        (
+            _TURN_5_REPLY,
+            "hi-IN",
+            "हाँ जी Aarav जी, पूछीये, आपका क्या question है?",
+        ),
+        (
+            _TURN_6_REPLY,
+            "hi-IN",
+            "हाँ जी, Aarav जी, आपका जो भी question है, आप बिना किसी hesitate के पूछ सकते हैं!",
+        ),
+    ],
+)
+def test_tts_converts_romanized_hindi_and_gujarati_leak_in_turns_5_and_6(
+    tmp_path: Path,
+    raw_text: str,
+    expected_lang: str,
+    expected_text: str,
+) -> None:
+    """Turn 5 and Turn 6 replies normalize romanized Hindi/Gujarati glitch to Devanagari + hi-IN."""
+    wav_b64 = _make_wav_base64()
+    fake_client = _FakeSarvamClient(
+        [
+            SimpleNamespace(request_id="req-turn-auto", audios=[wav_b64]),
+            SimpleNamespace(request_id="req-turn-en-override", audios=[wav_b64]),
+        ]
+    )
+    tts = SarvamTTS(_make_settings(tmp_path), client_factory=lambda _k: fake_client)
+
+    assert select_tts_language(raw_text, language_mode="auto") == expected_lang
+
+    res_auto = asyncio.run(tts.synthesize(raw_text, turn_id=5))
+    assert res_auto is not None
+    assert res_auto.language_code == expected_lang
+
+    # Even if active_language mistakenly started as en-IN, Devanagari output forces hi-IN
+    res_from_en = asyncio.run(tts.synthesize(raw_text, turn_id=6, language_code="en-IN"))
+    assert res_from_en is not None
+    assert res_from_en.language_code == expected_lang
+
+    assert len(fake_client.text_to_speech.calls) == 2
+    for call in fake_client.text_to_speech.calls:
+        assert call["text"] == expected_text
+        assert call["language_code"] == expected_lang
+        assert not any("\u0a80" <= ch <= "\u0aff" for ch in call["text"])
+
+
+@pytest.mark.parametrize(
+    "english_text",
+    [
+        "Yes, your admission at Amity University Online is confirmed.",
+        "Could you tell me the main reason or do you have any question?",
+        "No problem, please upload your documents so we can proceed.",
+        "Sure, your mentor Rohan Mehta is available Monday to Saturday from 10 AM to 7 PM.",
+        "Thank you for your time. Goodbye!",
+    ],
+)
+def test_tts_keeps_pure_english_replies_untouched_in_en_in(
+    tmp_path: Path,
+    english_text: str,
+) -> None:
+    """Pure English replies stay in Latin script and use en-IN."""
+    wav_b64 = _make_wav_base64()
+    fake_client = _FakeSarvamClient([SimpleNamespace(request_id="req-en", audios=[wav_b64])])
+    tts = SarvamTTS(_make_settings(tmp_path), client_factory=lambda _k: fake_client)
+
+    assert select_tts_language(english_text, language_mode="auto") == "en-IN"
+    res = asyncio.run(tts.synthesize(english_text, turn_id=1))
+    assert res is not None
+    assert res.language_code == "en-IN"
+    assert fake_client.text_to_speech.calls[0]["text"] == english_text
+    assert fake_client.text_to_speech.calls[0]["language_code"] == "en-IN"
+
+
+def test_tts_handles_unexpected_indic_scripts_in_hindi_vs_deliberate_other_languages(
+    tmp_path: Path,
+) -> None:
+    """Unexpected Indic scripts convert in Hindi mode without breaking deliberate other languages."""
+    wav_b64 = _make_wav_base64()
+    fake_client = _FakeSarvamClient(
+        [
+            SimpleNamespace(request_id="req-hi-guj", audios=[wav_b64]),
+            SimpleNamespace(request_id="req-hi-ben", audios=[wav_b64]),
+            SimpleNamespace(request_id="req-delib-gu", audios=[wav_b64]),
+            SimpleNamespace(request_id="req-delib-ta", audios=[wav_b64]),
+            SimpleNamespace(request_id="req-auto-gu", audios=[wav_b64]),
+        ]
+    )
+    tts = SarvamTTS(_make_settings(tmp_path), client_factory=lambda _k: fake_client)
+
+    # Unexpected Gujarati/Bengali inside Hindi conversation -> normalized to Devanagari + hi-IN
+    res_hi_guj = asyncio.run(
+        tts.synthesize("आप मुझे બતાવો", turn_id=1, language_code="hi-IN")
+    )
+    assert res_hi_guj is not None
+    assert res_hi_guj.language_code == "hi-IN"
+    assert fake_client.text_to_speech.calls[0]["text"] == "आप मुझे बतावो"
+
+    res_hi_ben = asyncio.run(
+        tts.synthesize("আপনার question पूछिए", turn_id=2, language_code="hi-IN")
+    )
+    assert res_hi_ben is not None
+    assert res_hi_ben.language_code == "hi-IN"
+    assert fake_client.text_to_speech.calls[1]["text"] == "आपनार question पूछिए"
+
+    # Deliberate Gujarati and Tamil replies stay untouched with their own language codes
+    deliberate_gu = "નમસ્તે, તમારો પ્રશ્ન શું છે?"
+    res_gu = asyncio.run(tts.synthesize(deliberate_gu, turn_id=3, language_code="gu-IN"))
+    assert res_gu is not None
+    assert res_gu.language_code == "gu-IN"
+    assert fake_client.text_to_speech.calls[2]["text"] == deliberate_gu
+    assert fake_client.text_to_speech.calls[2]["language_code"] == "gu-IN"
+
+    deliberate_ta = "வணக்கம், நான் எப்படி உதவ முடியும்?"
+    res_ta = asyncio.run(tts.synthesize(deliberate_ta, turn_id=4, language_code="ta-IN"))
+    assert res_ta is not None
+    assert res_ta.language_code == "ta-IN"
+    assert fake_client.text_to_speech.calls[3]["text"] == deliberate_ta
+    assert fake_client.text_to_speech.calls[3]["language_code"] == "ta-IN"
+
+    # Pure Gujarati in auto mode is detected as gu-IN and not mangled into Devanagari
+    res_auto_gu = asyncio.run(tts.synthesize(deliberate_gu, turn_id=5))
+    assert res_auto_gu is not None
+    assert res_auto_gu.language_code == "gu-IN"
+    assert fake_client.text_to_speech.calls[4]["text"] == deliberate_gu
+
+
+def test_sentence_streaming_normalizes_turns_5_and_6_and_preserves_english_with_zero_extra_llm_calls(
+    tmp_path: Path,
+) -> None:
+    """Streaming TTS normalizes each sentence chunk with zero extra LLM calls."""
+    from collections.abc import AsyncIterator
+    from conversation.state import ConversationState, ConversationStateManager
+    from engine import ConversationEngine
+    from llm import FallbackLLMRouter, GeminiProvider
+
+    del tmp_path
+
+    class _LocalStreamingLLM:
+        def __init__(self, chunks: list[str]) -> None:
+            self._chunks = list(chunks)
+            self.stream_calls = 0
+            self.generate_calls = 0
+
+        def reset_conversation_history(self) -> None:
+            return None
+
+        async def generate_reply(self, *_a: Any, **_kw: Any) -> str:
+            self.generate_calls += 1
+            return ""
+
+        async def generate_reply_stream(
+            self,
+            _user_text: str,
+            **_kwargs: Any,
+        ) -> AsyncIterator[str]:
+            self.stream_calls += 1
+            for item in self._chunks:
+                yield item
+
+        async def commit_streamed_turn(
+            self,
+            _user_text: str,
+            _assistant_text: str,
+            *,
+            generation_id: int | None = None,
+        ) -> bool:
+            del generation_id
+            return True
+
+    class _LocalSpeaker:
+        is_playing = False
+        current_playback_rms = 0.0
+
+        def stop(self) -> None:
+            return None
+
+        async def play(self, *_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(duration_seconds=0.01, interrupted=False, underflow_count=0)
+
+    class _CapturingTTS:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None]] = []
+
+        async def synthesize(
+            self,
+            text: str,
+            *,
+            turn_id: int | None = None,
+            language_code: str | None = None,
+        ) -> TTSResult:
+            del turn_id
+            self.calls.append((text, language_code))
+            return TTSResult(
+                samples=np.full(200, 100, dtype=np.int16),
+                sample_rate=16000,
+                channels=1,
+                language_code=language_code or "en-IN",
+                duration_seconds=0.01,
+            )
+
+    turn5_chunks = [
+        "Haan ji Aarav ji, ",
+        "પૂછીye, ",
+        "aapka kya question hai?",
+    ]
+    turn6_chunks = [
+        "Haan ji, Aarav ji, ",
+        "aapka jo bhi question hai, ",
+        "aap bina kisi hesitate ke pooch sakte hain!",
+    ]
+    multi_sentence_hindi_then_gujarati = [
+        "Haan ji Aarav ji aapka स्वागत hai. ",
+        "કૃપયા પોતાનો question પૂછીye?",
+    ]
+    english_chunks = [
+        "Yes, your documents are verified. ",
+        "Could you tell me the main reason or your question?",
+    ]
+
+    async def _run_streamed(
+        chunks: list[str], initial_lang: str
+    ) -> tuple[list[tuple[str, str | None]], int, int]:
+        client = _LocalStreamingLLM(chunks)
+        provider = GeminiProvider(client, provider_name="gemini", model_name="gemini-3.5-flash-lite")
+        router = FallbackLLMRouter(primary=provider, system_prompt="You are Sara.")
+        engine = ConversationEngine(router)
+        tts = _CapturingTTS()
+        speaker = _LocalSpeaker()
+        sm = ConversationStateManager()
+        sm.transition(ConversationState.LISTENING, reason="ready")
+        sm.transition(ConversationState.PROCESSING, turn_id=1, reason="streaming")
+        playback_active = asyncio.Event()
+        metrics = app_main.TurnLatencyMetrics(turn_id=1, streaming_used=True, t_stt_final=0.0)
+        display = app_main._TerminalPipelineDisplay("Sara", logging.getLogger("test_stream_tts"))
+        prep = engine.prepare_turn("test")
+
+        await app_main._speak_tts_stream(
+            prepared=prep,
+            turn_id=1,
+            gen_id=sm.generation_id,
+            active_engine=engine,
+            tts=tts,
+            speaker=speaker,
+            display=display,
+            playback_active=playback_active,
+            post_playback_delay_s=0.0,
+            agent_name="Sara",
+            active_state=sm,
+            logger=logging.getLogger("test_stream_tts"),
+            latency_metrics=metrics,
+            language_code=initial_lang,
+        )
+        return tts.calls, client.stream_calls, client.generate_calls
+
+    calls_5, stream_5, gen_5 = asyncio.run(_run_streamed(turn5_chunks, "en-IN"))
+    assert (stream_5, gen_5) == (1, 0)
+    assert calls_5
+    combined_5 = " ".join(text for text, _ in calls_5)
+    assert "हाँ जी" in combined_5
+    assert "पूछीये" in combined_5
+    assert "आपका क्या question है?" in combined_5
+    assert not any("\u0a80" <= ch <= "\u0aff" for ch in combined_5)
+    assert all(lang == "hi-IN" for _, lang in calls_5)
+
+    calls_6, stream_6, gen_6 = asyncio.run(_run_streamed(turn6_chunks, "en-IN"))
+    assert (stream_6, gen_6) == (1, 0)
+    assert calls_6
+    combined_6 = " ".join(text for text, _ in calls_6)
+    assert "हाँ जी" in combined_6
+    assert "पूछ सकते हैं!" in combined_6
+    assert all(lang == "hi-IN" for _, lang in calls_6)
+
+    calls_multi, stream_multi, gen_multi = asyncio.run(
+        _run_streamed(multi_sentence_hindi_then_gujarati, "en-IN")
+    )
+    assert (stream_multi, gen_multi) == (1, 0)
+    assert len(calls_multi) == 2
+    assert not any("\u0a80" <= ch <= "\u0aff" for text, _ in calls_multi for ch in text)
+    assert all(lang == "hi-IN" for _, lang in calls_multi)
+
+    calls_en, stream_en, gen_en = asyncio.run(_run_streamed(english_chunks, "en-IN"))
+    assert (stream_en, gen_en) == (1, 0)
+    assert calls_en == [
+        ("Yes, your documents are verified.", "en-IN"),
+        ("Could you tell me the main reason or your question?", "en-IN"),
+    ]
+
+
+def test_tts_prewarm_cache_and_websocket_streaming_with_rest_fallback(
+    tmp_path: Path,
+) -> None:
+    """Prewarm populates 0 ms backchannel cache and WebSocket streaming yields PCM chunks cleanly."""
+    import base64 as _b64
+
+    wav_b64 = _make_wav_base64(sample_rate=22050, channels=1, frames=220)
+    pcm_chunk_b64 = _b64.b64encode(np.full(220, 42, dtype="<i2").tobytes()).decode("ascii")
+
+    ws_events = [
+        SimpleNamespace(
+            type="audio",
+            data=SimpleNamespace(audio=pcm_chunk_b64, request_id="ws-req-1"),
+        ),
+        SimpleNamespace(
+            type="event",
+            data=SimpleNamespace(event_type="final"),
+        ),
+    ]
+    ws_configured: list[dict[str, Any]] = []
+    ws_converted: list[str] = []
+
+    class _FakeWSSock:
+        async def configure(self, **kwargs: Any) -> None:
+            ws_configured.append(kwargs)
+
+        async def convert(self, text: str) -> None:
+            ws_converted.append(text)
+
+        async def flush(self) -> None:
+            return None
+
+        async def recv(self) -> Any:
+            return ws_events.pop(0)
+
+    class _FakeWSConnect:
+        def __init__(self, **_kw: Any) -> None:
+            return None
+
+        async def __aenter__(self) -> _FakeWSSock:
+            return _FakeWSSock()
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+    fake_rest = _FakeTextToSpeech([SimpleNamespace(request_id="req-warm", audios=[wav_b64])])
+    fake_client = SimpleNamespace(
+        text_to_speech=fake_rest,
+        text_to_speech_streaming=SimpleNamespace(connect=lambda **kw: _FakeWSConnect(**kw)),
+    )
+    tts = SarvamTTS(_make_settings(tmp_path), client_factory=lambda _k: fake_client)
+
+    async def _run() -> None:
+        warmed = await tts.prewarm(["ठीक है।"])
+        assert warmed == 1
+        assert tts.get_cached_backchannel() is not None
+        assert len(fake_rest.calls) == 1
+
+        # Cache hit avoids duplicate API call
+        cached_res = await tts.synthesize("ठीक है।", turn_id=1)
+        assert cached_res is not None
+        assert len(fake_rest.calls) == 1
+
+        # Uncached text streams via Sarvam WebSocket TTS
+        streamed = [
+            chunk async for chunk in tts.synthesize_stream("नमस्ते विक्रम जी!", turn_id=2)
+        ]
+        assert len(streamed) == 1
+        assert streamed[0].language_code == "hi-IN"
+        assert streamed[0].sample_rate == 22050
+        assert ws_configured[0]["enable_preprocessing"] is True
+        assert ws_converted == ["नमस्ते विक्रम जी!"]
+        await tts.close()
+
+    asyncio.run(_run())
+
+
+def test_prepare_tts_normalizes_indian_currency_and_grouped_numbers() -> None:
+    """Currency and comma/round-thousand amounts expand to spoken words instead of digit-by-digit zeroes."""
+    from services.sarvam_tts import prepare_tts_text_and_language
+
+    # Exact post-admission Referral Program Hindi/Hinglish sentence that previously sounded like "10 rupay 0 0 0".
+    hi_text, hi_lang = prepare_tts_text_and_language(
+        "तो आपको up to ₹10,000 तक का referral reward मिल सकता है।",
+        language_mode="auto",
+    )
+    assert hi_lang == "hi-IN"
+    assert "दस हज़ार रुपये" in hi_text
+    assert "₹" not in hi_text and ",000" not in hi_text and "000" not in hi_text
+
+    # Uncomma'd ₹10000, Rs 14,000, explicit suffix, and standalone 10000 in Hindi context.
+    t1, _ = prepare_tts_text_and_language("आपको ₹10000 तक मिल सकता है।")
+    assert "दस हज़ार रुपये" in t1
+
+    t2, _ = prepare_tts_text_and_language("धन्यवाद Meera जी, आपकी pending fee Rs 14,000 है।")
+    assert "चौदह हज़ार रुपये" in t2
+
+    t3, _ = prepare_tts_text_and_language("आपको 10,000 रुपये तक मिलेंगे।")
+    assert "दस हज़ार रुपये" in t3
+    assert "रुपये रुपये" not in t3
+
+    t4, _ = prepare_tts_text_and_language("10000 तक का reward है।")
+    assert "दस हज़ार तक" in t4
+
+    # English currency expands cleanly in en-IN without comma-digit reading.
+    en_text, en_lang = prepare_tts_text_and_language("You can earn up to ₹10,000 as a reward.")
+    assert en_lang == "en-IN"
+    assert "ten thousand rupees" in en_text
+
+    # Phone numbers, toll-free numbers, years, clock times, and student IDs stay untouched.
+    preserved, _ = prepare_tts_text_and_language(
+        "Aap 2026 batch ke 10 AM - 7 PM support +91-9800011223 ya 1800-420-5757 aur CV-1042 par check karein."
+    )
+    assert "2026" in preserved
+    assert "+91-9800011223" in preserved
+    assert "1800-420-5757" in preserved
+    assert "CV-1042" in preserved

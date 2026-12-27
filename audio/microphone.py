@@ -12,7 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import sounddevice as sd
+
+try:
+    import sounddevice as sd  # type: ignore[import-untyped]
+
+    _SOUNDDEVICE_IMPORT_ERROR: Exception | None = None
+except (ImportError, OSError) as exc:  # pragma: no cover - headless Linux without PortAudio
+    sd = None  # type: ignore[assignment]
+    _SOUNDDEVICE_IMPORT_ERROR = exc
 
 from audio.audio_utils import (
     calculate_expected_samples,
@@ -36,6 +43,15 @@ class MicrophoneStreamError(MicrophoneError):
     """Raised when the active microphone stream disconnects or fails."""
 
 
+def _require_sounddevice() -> Any:
+    if sd is None:
+        detail = f": {_SOUNDDEVICE_IMPORT_ERROR}" if _SOUNDDEVICE_IMPORT_ERROR else ""
+        raise MicrophoneError(
+            f"Local microphone capture requires 'sounddevice' and PortAudio{detail}."
+        )
+    return sd
+
+
 @dataclass(frozen=True)
 class AudioDeviceInfo:
     """Metadata describing an available audio input device."""
@@ -49,10 +65,11 @@ class AudioDeviceInfo:
 
 def list_input_devices() -> list[AudioDeviceInfo]:
     """Return all available audio devices capable of microphone input."""
+    sd_mod = _require_sounddevice()
     try:
-        devices = sd.query_devices()
-        default_input_idx = sd.default.device[0] if sd.default.device else None
-    except sd.PortAudioError as exc:
+        devices = sd_mod.query_devices()
+        default_input_idx = sd_mod.default.device[0] if sd_mod.default.device else None
+    except sd_mod.PortAudioError as exc:
         raise MicrophoneError(f"Failed to query audio devices: {exc}") from exc
 
     input_devices: list[AudioDeviceInfo] = []
@@ -471,6 +488,7 @@ class MicrophoneInput:
 
     def start(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[bytes | None]:
         """Open and start the continuous microphone stream (preventing duplicates)."""
+        _require_sounddevice()
         if self._stream is not None:
             logger.warning("Existing microphone stream detected; closing before restarting.")
             self.close()

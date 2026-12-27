@@ -326,8 +326,7 @@ _NEGATIVE_FEEDBACK_PHRASES = (
     "संतुष्ट नहीं",
 )
 
-_CLOSING_NO_MORE_QUESTIONS = (
-    "no",
+_UNAMBIGUOUS_CLOSING_PHRASES = (
     "no thanks",
     "no thank you",
     "nothing else",
@@ -340,12 +339,83 @@ _CLOSING_NO_MORE_QUESTIONS = (
     "i am good",
     "bye",
     "goodbye",
-    "nahi",
     "kuch nahi",
     "bas itna hi",
-    "dhanyavaad",
-    "नहीं",
     "कुछ नहीं",
+    "बस इतना ही",
+    "aur kuch nahi",
+    "और कुछ नहीं",
+    "no questions",
+    "no other questions",
+    "no more questions",
+    "no any questions",
+    "koi question nahi",
+    "koi doubt nahi",
+    "कोई question नहीं",
+    "कोई doubt नहीं",
+)
+
+_SHORT_CLOSING_CORE_TOKENS = frozenset(
+    {
+        "no",
+        "nahi",
+        "nahin",
+        "नहीं",
+        "dhanyavaad",
+        "धन्यवाद",
+        "bye",
+        "goodbye",
+    }
+)
+
+_SHORT_CLOSING_ALLOWED_TOKENS = _SHORT_CLOSING_CORE_TOKENS | frozenset(
+    {
+        "ji",
+        "जी",
+        "haan",
+        "han",
+        "हाँ",
+        "हां",
+        "ok",
+        "okay",
+        "ठीक",
+        "theek",
+        "thik",
+        "hai",
+        "हैं",
+        "है",
+        "thank",
+        "thanks",
+        "you",
+        "for",
+        "now",
+        "question",
+        "questions",
+        "doubt",
+        "doubts",
+        "koi",
+        "कोई",
+        "nothing",
+        "else",
+        "more",
+        "other",
+        "any",
+        "aur",
+        "और",
+        "kuch",
+        "कुछ",
+        "bas",
+        "बस",
+        "itna",
+        "इतना",
+        "hi",
+        "ही",
+        "sir",
+        "mam",
+        "ma'am",
+        "sara",
+        "सारा",
+    }
 )
 
 _EXPLICIT_CALL_ENDING_PHRASES = (
@@ -781,9 +851,21 @@ def is_document_acknowledgment(user_text: str) -> bool:
 def is_closing_confirmation(user_text: str) -> bool:
     """Return True when user indicates they have no further questions or are ending the call."""
     cleaned = user_text.strip().lower()
-    if not cleaned:
+    if not cleaned or "?" in cleaned:
         return False
-    if any(phrase == cleaned or phrase in cleaned for phrase in _CLOSING_NO_MORE_QUESTIONS):
+    if detect_early_topic(cleaned) is not None:
+        return False
+    tokens = [tok.lower() for tok in _TOKEN_RE.findall(cleaned)]
+    if not tokens:
+        return False
+    if any(phrase in cleaned for phrase in _UNAMBIGUOUS_CLOSING_PHRASES):
+        return True
+    token_set = frozenset(tokens)
+    if (
+        len(tokens) <= 7
+        and bool(token_set & _SHORT_CLOSING_CORE_TOKENS)
+        and token_set <= _SHORT_CLOSING_ALLOWED_TOKENS
+    ):
         return True
     return False
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
 import httpx
@@ -25,10 +25,12 @@ from llm.models import LLMRequest, LLMResponse
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+DEFAULT_GNANI_LLM_BASE_URL = "https://api.vachana.ai/v1"
 
 _DEFAULT_BASE_URLS: dict[str, str] = {
     "openai": DEFAULT_OPENAI_BASE_URL,
     "groq": DEFAULT_GROQ_BASE_URL,
+    "gnani": DEFAULT_GNANI_LLM_BASE_URL,
 }
 
 
@@ -113,6 +115,9 @@ class OpenAICompatibleProvider:
         base_url: str = "",
         timeout_seconds: float = 30.0,
         max_output_tokens: int | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+        include_stream_usage: bool | None = None,
         client_factory: Callable[[float], httpx.AsyncClient] | None = None,
     ) -> None:
         cleaned_provider = (provider_name or "").strip().lower()
@@ -137,11 +142,19 @@ class OpenAICompatibleProvider:
         self._base_url = resolve_openai_compat_base_url(cleaned_provider, base_url)
         self._timeout_seconds = max(0.5, float(timeout_seconds))
         self._max_output_tokens = max_output_tokens
+        self._extra_headers = dict(extra_headers) if extra_headers else {}
+        self._extra_body = dict(extra_body) if extra_body else {}
+        self._include_stream_usage = (
+            bool(include_stream_usage)
+            if include_stream_usage is not None
+            else (cleaned_provider in ("openai", "groq"))
+        )
         self._client_factory = client_factory or (
             lambda timeout: httpx.AsyncClient(timeout=timeout)
         )
         self._client: httpx.AsyncClient | None = None
         self._last_usage: dict[str, int] | None = None
+        self._last_timing: dict[str, float | None] | None = None
 
     @property
     def provider_name(self) -> str:
@@ -157,6 +170,11 @@ class OpenAICompatibleProvider:
     def last_usage(self) -> dict[str, int] | None:
         """Token usage captured from the most recent completed request."""
         return dict(self._last_usage) if self._last_usage is not None else None
+
+    @property
+    def last_timing(self) -> dict[str, float | None] | None:
+        """Sub-stage timestamps captured from the most recent request."""
+        return dict(self._last_timing) if self._last_timing is not None else None
 
     def _get_client(self, timeout_seconds: float) -> httpx.AsyncClient:
         if self._client is None or getattr(self._client, "is_closed", False):
@@ -176,7 +194,7 @@ class OpenAICompatibleProvider:
             "messages": messages,
             "stream": stream,
         }
-        if stream and self._provider_name in ("openai", "groq"):
+        if stream and self._include_stream_usage:
             payload["stream_options"] = {"include_usage": True}
         if (
             isinstance(self._max_output_tokens, int)
@@ -184,17 +202,25 @@ class OpenAICompatibleProvider:
             and self._max_output_tokens > 0
         ):
             payload["max_tokens"] = self._max_output_tokens
+        if self._extra_body:
+            for k, v in self._extra_body.items():
+                if v is not None:
+                    payload.setdefault(k, v)
         return payload
 
     def _headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        if self._extra_headers:
+            headers.update(self._extra_headers)
+        return headers
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         """Execute one non-streaming chat completion request."""
         self._last_usage = None
+        self._last_timing = None
         timeout_s = float(
             request.timeout_seconds
             if request.timeout_seconds is not None and request.timeout_seconds > 0
@@ -223,6 +249,11 @@ class OpenAICompatibleProvider:
                 f"{self._provider_name} HTTP transport error: {exc}",
                 provider=self._provider_name,
             ) from exc
+
+        self._last_timing = {
+            "t_llm_http_headers": time.perf_counter(),
+            "t_llm_first_sse": None,
+        }
 
         if response.status_code >= 400:
             raise _classify_http_status(
@@ -258,6 +289,8 @@ class OpenAICompatibleProvider:
 
         latency_s = time.perf_counter() - started_at
         metadata: dict[str, Any] = {"turn_id": request.turn_id}
+        if self._last_timing is not None:
+            metadata["timing"] = dict(self._last_timing)
         if usage is not None:
             metadata["usage"] = usage
         return LLMResponse(
@@ -277,6 +310,7 @@ class OpenAICompatibleProvider:
         """Stream SSE text deltas from Chat Completions without mutating external history."""
         del commit_history
         self._last_usage = None
+        self._last_timing = None
         timeout_s = float(
             request.timeout_seconds
             if request.timeout_seconds is not None and request.timeout_seconds > 0
@@ -285,6 +319,8 @@ class OpenAICompatibleProvider:
         client = self._get_client(timeout_s)
         url = f"{self._base_url}/chat/completions"
         yielded_any = False
+        t_headers: float | None = None
+        t_first_sse: float | None = None
 
         try:
             async with asyncio.timeout(timeout_s + 2.0):
@@ -295,6 +331,11 @@ class OpenAICompatibleProvider:
                     json=self._build_payload(request, stream=True),
                     timeout=timeout_s,
                 ) as response:
+                    t_headers = time.perf_counter()
+                    self._last_timing = {
+                        "t_llm_http_headers": t_headers,
+                        "t_llm_first_sse": None,
+                    }
                     if response.status_code >= 400:
                         body = await response.aread()
                         raise _classify_http_status(
@@ -309,6 +350,12 @@ class OpenAICompatibleProvider:
                         payload_str = line[5:].strip()
                         if payload_str == "[DONE]":
                             break
+                        if t_first_sse is None:
+                            t_first_sse = time.perf_counter()
+                            self._last_timing = {
+                                "t_llm_http_headers": t_headers,
+                                "t_llm_first_sse": t_first_sse,
+                            }
                         try:
                             chunk_obj = json.loads(payload_str)
                         except json.JSONDecodeError:
@@ -342,6 +389,18 @@ class OpenAICompatibleProvider:
                 f"{self._provider_name} stream yielded no text.",
                 provider=self._provider_name,
             )
+
+    async def prewarm(self) -> bool:
+        """Warm TCP/TLS connection pool without burning completion tokens."""
+        client = self._get_client(self._timeout_seconds)
+        try:
+            await asyncio.wait_for(
+                client.head(f"{self._base_url}/models", timeout=2.5),
+                timeout=3.0,
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     async def close(self) -> None:
         """Close underlying async HTTP transport if initialized."""

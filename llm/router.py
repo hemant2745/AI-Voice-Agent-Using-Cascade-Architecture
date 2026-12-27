@@ -35,6 +35,7 @@ class FallbackLLMRouter:
         system_prompt: str = "",
         max_history_turns: int = 10,
         primary_timeout_seconds: float | None = None,
+        primary_first_token_timeout_seconds: float | None = None,
         primary_retry_limit: int = 0,
         fallback_timeout_seconds: float | None = None,
         fallback_retry_limit: int = 0,
@@ -56,6 +57,7 @@ class FallbackLLMRouter:
         self._system_prompt = system_prompt.strip()
         self._max_history_turns = max_history_turns
         self._primary_timeout_seconds = primary_timeout_seconds
+        self._primary_first_token_timeout_seconds = primary_first_token_timeout_seconds
         self._primary_retry_limit = max(0, primary_retry_limit)
         self._fallback_timeout_seconds = fallback_timeout_seconds
         self._fallback_retry_limit = max(0, fallback_retry_limit)
@@ -308,6 +310,7 @@ class FallbackLLMRouter:
                 history=history_snapshot,
                 turn_id=turn_id,
                 timeout_seconds=self._primary_timeout_seconds,
+                first_token_timeout_seconds=self._primary_first_token_timeout_seconds,
                 generation_id=generation_id,
             )
 
@@ -345,12 +348,18 @@ class FallbackLLMRouter:
                     if isinstance(primary_resp.metadata, dict)
                     else None
                 ) or getattr(self._primary, "last_usage", None)
+                timing = (
+                    primary_resp.metadata.get("timing")
+                    if isinstance(primary_resp.metadata, dict)
+                    else None
+                ) or getattr(self._primary, "last_timing", None)
                 self._last_turn_telemetry = {
                     "provider": primary_resp.provider,
                     "model": primary_resp.model,
                     "used_fallback": False,
                     "primary_error_category": None,
                     "usage": dict(usage) if isinstance(usage, dict) else None,
+                    "timing": dict(timing) if isinstance(timing, dict) else None,
                 }
                 return LLMRouterResult(
                     text=primary_resp.text,
@@ -423,12 +432,18 @@ class FallbackLLMRouter:
                 if isinstance(fallback_resp.metadata, dict)
                 else None
             ) or getattr(self._fallback, "last_usage", None)
+            timing = (
+                fallback_resp.metadata.get("timing")
+                if isinstance(fallback_resp.metadata, dict)
+                else None
+            ) or getattr(self._fallback, "last_timing", None)
             self._last_turn_telemetry = {
                 "provider": fallback_resp.provider,
                 "model": fallback_resp.model,
                 "used_fallback": True,
                 "primary_error_category": primary_error.category.value,
                 "usage": dict(usage) if isinstance(usage, dict) else None,
+                "timing": dict(timing) if isinstance(timing, dict) else None,
             }
             return LLMRouterResult(
                 text=fallback_resp.text,
@@ -484,6 +499,16 @@ class FallbackLLMRouter:
 
     commit_turn = commit_streamed_turn
 
+    def snapshot_history(self) -> tuple[LLMMessage, ...]:
+        """Return an immutable snapshot of shared router history for rollback."""
+        return tuple(self._history)
+
+    def restore_history(self, snapshot: tuple[LLMMessage, ...] | list[LLMMessage]) -> None:
+        """Restore shared router & wrapped provider history to an earlier snapshot."""
+        self._history = list(snapshot)
+        self._trim_history()
+        self._sync_underlying_history()
+
     async def generate_stream(
         self,
         user_text: str,
@@ -524,6 +549,7 @@ class FallbackLLMRouter:
                 history=history_snapshot,
                 turn_id=turn_id,
                 timeout_seconds=self._primary_timeout_seconds,
+                first_token_timeout_seconds=self._primary_first_token_timeout_seconds,
                 generation_id=generation_id,
             )
 
@@ -581,12 +607,14 @@ class FallbackLLMRouter:
                             provider=self._primary.provider_name,
                         )
                     primary_usage = getattr(self._primary, "last_usage", None)
+                    primary_timing = getattr(self._primary, "last_timing", None)
                     self._last_turn_telemetry = {
                         "provider": self._primary.provider_name,
                         "model": self._primary.model_name,
                         "used_fallback": False,
                         "primary_error_category": None,
                         "usage": dict(primary_usage) if isinstance(primary_usage, dict) else None,
+                        "timing": dict(primary_timing) if isinstance(primary_timing, dict) else None,
                     }
                     if auto_commit and not self._is_stale(generation_id):
                         self._history.append(LLMMessage(role="user", text=cleaned_input))
@@ -610,12 +638,18 @@ class FallbackLLMRouter:
                         if isinstance(primary_resp.metadata, dict)
                         else None
                     ) or getattr(self._primary, "last_usage", None)
+                    primary_timing = (
+                        primary_resp.metadata.get("timing")
+                        if isinstance(primary_resp.metadata, dict)
+                        else None
+                    ) or getattr(self._primary, "last_timing", None)
                     self._last_turn_telemetry = {
                         "provider": primary_resp.provider,
                         "model": primary_resp.model,
                         "used_fallback": False,
                         "primary_error_category": None,
                         "usage": dict(primary_usage) if isinstance(primary_usage, dict) else None,
+                        "timing": dict(primary_timing) if isinstance(primary_timing, dict) else None,
                     }
                     yielded_any = True
                     yield primary_resp.text
@@ -700,12 +734,14 @@ class FallbackLLMRouter:
                             provider=self._fallback.provider_name,
                         )
                     fb_usage = getattr(self._fallback, "last_usage", None)
+                    fb_timing = getattr(self._fallback, "last_timing", None)
                     self._last_turn_telemetry = {
                         "provider": self._fallback.provider_name,
                         "model": self._fallback.model_name,
                         "used_fallback": True,
                         "primary_error_category": primary_error.category.value,
                         "usage": dict(fb_usage) if isinstance(fb_usage, dict) else None,
+                        "timing": dict(fb_timing) if isinstance(fb_timing, dict) else None,
                     }
                     if auto_commit and not self._is_stale(generation_id):
                         self._history.append(LLMMessage(role="user", text=cleaned_input))
@@ -731,12 +767,18 @@ class FallbackLLMRouter:
                 if isinstance(fallback_resp.metadata, dict)
                 else None
             ) or getattr(self._fallback, "last_usage", None)
+            fb_timing = (
+                fallback_resp.metadata.get("timing")
+                if isinstance(fallback_resp.metadata, dict)
+                else None
+            ) or getattr(self._fallback, "last_timing", None)
             self._last_turn_telemetry = {
                 "provider": fallback_resp.provider,
                 "model": fallback_resp.model,
                 "used_fallback": True,
                 "primary_error_category": primary_error.category.value,
                 "usage": dict(fb_usage) if isinstance(fb_usage, dict) else None,
+                "timing": dict(fb_timing) if isinstance(fb_timing, dict) else None,
             }
             yield fallback_resp.text
             if auto_commit and not self._is_stale(generation_id):
@@ -744,6 +786,42 @@ class FallbackLLMRouter:
                 self._history.append(LLMMessage(role="assistant", text=fallback_resp.text))
                 self._trim_history()
                 self._sync_underlying_history()
+
+    async def prewarm(self) -> bool:
+        """Delegate startup prewarming to the active primary provider within a 3s bound."""
+        prewarm_fn = getattr(self._primary, "prewarm", None)
+        if not callable(prewarm_fn):
+            logger.debug(
+                "Primary provider %s has no prewarm() method; skipping.",
+                self._primary.provider_name,
+            )
+            return False
+        started_at = time.perf_counter()
+        try:
+            res = prewarm_fn()
+            if inspect.isawaitable(res):
+                res = await asyncio.wait_for(res, timeout=3.0)
+            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            ok = True if res is None else bool(res)
+            logger.info(
+                "LLM router prewarm completed via %s (%s) in %.1f ms (ok=%s).",
+                self._primary.provider_name,
+                self._primary.model_name,
+                elapsed_ms,
+                ok,
+            )
+            return ok
+        except Exception as exc:  # noqa: BLE001
+            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            logger.warning(
+                "LLM router prewarm failed for %s (%s) after %.1f ms (%s): %s",
+                self._primary.provider_name,
+                self._primary.model_name,
+                elapsed_ms,
+                type(exc).__name__,
+                exc,
+            )
+            return False
 
     async def close(self) -> None:
         """Clear shared history and close primary/fallback providers."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import re
@@ -264,6 +265,22 @@ class WorkflowRoleAdapter:
         if callable(fn):
             fn(callback)
 
+    def snapshot_state(self) -> dict[str, Any] | None:
+        state = getattr(self._workflow, "state", None)
+        if state is None:
+            return None
+        return {
+            "wf_state": copy.deepcopy(state),
+            "privacy_blocked": getattr(self._workflow, "_last_reply_privacy_blocked", False),
+        }
+
+    def restore_state(self, snapshot: dict[str, Any] | None) -> None:
+        if not snapshot or not hasattr(self._workflow, "state"):
+            return
+        self._workflow.state = copy.deepcopy(snapshot["wf_state"])
+        if hasattr(self._workflow, "_last_reply_privacy_blocked"):
+            self._workflow._last_reply_privacy_blocked = snapshot["privacy_blocked"]
+
 
 def _coerce_role_adapter(role_adapter: Any | None) -> TurnRoleAdapter | None:
     """Wrap raw workflow objects in `WorkflowRoleAdapter` while keeping `TurnRoleAdapter` as-is."""
@@ -290,6 +307,7 @@ class ConversationEngine:
         role_adapter: Any | None = None,
         is_generation_current: Callable[[int], bool] | None = None,
         static_503_fallback_text: str | None = None,
+        static_timeout_fallback_text: str | None = None,
         wrong_person_reply: str = _DEFAULT_WRONG_PERSON_LOCKDOWN_REPLY,
     ) -> None:
         self._llm = llm
@@ -298,6 +316,7 @@ class ConversationEngine:
         self._adapter = _coerce_role_adapter(role_adapter)
         self._is_generation_current_fn = is_generation_current
         self._static_503_fallback_text = static_503_fallback_text
+        self._static_timeout_fallback_text = static_timeout_fallback_text
         self._wrong_person_reply = wrong_person_reply
 
         self._security_policy = security_policy or SecurityPolicy(
@@ -372,6 +391,39 @@ class ConversationEngine:
     def discard_pending_history(self) -> None:
         """Discard any uncommitted deferred turn history."""
         self._pending_history_commit = None
+
+    def snapshot_turn_state(self) -> dict[str, Any]:
+        """Capture engine & adapter mutable state before a turn for pre-audio cancellation rollback."""
+        adapter_snap: Any = None
+        if self._adapter is not None:
+            snap_fn = getattr(self._adapter, "snapshot_state", None)
+            if callable(snap_fn):
+                adapter_snap = snap_fn()
+        return {
+            "security": (
+                self._security_state.identity_verified,
+                self._security_state.wrong_person_detected,
+                self._security_state.locked_down,
+                self._security_state.call_closed,
+            ),
+            "adapter": adapter_snap,
+        }
+
+    def restore_turn_state(self, snapshot: dict[str, Any] | None) -> None:
+        """Restore engine & adapter state when a pending LLM request is superseded before audio starts."""
+        self._pending_history_commit = None
+        if not snapshot:
+            return
+        id_ver, wrong, locked, closed = snapshot["security"]
+        self._security_state.identity_verified = id_ver
+        self._security_state.wrong_person_detected = wrong
+        self._security_state.locked_down = locked
+        self._security_state.call_closed = closed
+        adapter_snap = snapshot.get("adapter")
+        if self._adapter is not None and adapter_snap is not None:
+            restore_fn = getattr(self._adapter, "restore_state", None)
+            if callable(restore_fn):
+                restore_fn(adapter_snap)
 
     async def commit_deferred_history(
         self,
@@ -607,14 +659,31 @@ class ConversationEngine:
                     not defer_history_commit or not supports_commit_flag
                 )
             except Exception as exc:
+                is_503 = getattr(exc, "status_code", None) == 503 or "503" in str(exc)
+                is_timeout = (
+                    isinstance(exc, (TimeoutError,))
+                    or getattr(getattr(exc, "category", None), "value", None) == "timeout"
+                    or "timed out" in str(exc).lower()
+                    or "timeout" in type(exc).__name__.lower()
+                )
+                fallback_choice: str | None = None
+                if is_503 and self._static_503_fallback_text is not None:
+                    fallback_choice = self._static_503_fallback_text
+                elif is_timeout and (
+                    self._static_timeout_fallback_text is not None
+                    or self._static_503_fallback_text is not None
+                ):
+                    fallback_choice = (
+                        self._static_timeout_fallback_text
+                        or self._static_503_fallback_text
+                    )
                 if (
-                    self._static_503_fallback_text is None
-                    or getattr(exc, "status_code", None) != 503
+                    fallback_choice is None
                     or not self.is_generation_current(generation_id)
                 ):
                     raise
                 used_static_503_fallback = True
-                raw_reply = self._static_503_fallback_text
+                raw_reply = fallback_choice
 
         if not self.is_generation_current(generation_id):
             return None

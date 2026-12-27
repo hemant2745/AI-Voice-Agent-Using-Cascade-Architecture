@@ -21,10 +21,17 @@ from audio.audio_utils import calculate_pcm_rms, format_volume_meter
 from audio.microphone import MicrophoneError, MicrophoneInput, get_windows_mic_mute_state
 from audio.speaker import SpeakerPlaybackError, SpeakerPlayer
 from audio.vad import BargeInDetector, VoiceActivityDetector
+from audio_processing import (
+    NoiseCancellationError,
+    RealtimeNoiseCanceller,
+    build_noise_canceller_from_settings,
+)
 from config.settings import ConfigurationError, Settings
 from conversation.barge_in import (
     BargeInTranscriptDecision,
     SentenceAwareBargeInController,
+    count_meaningful_words,
+    is_probable_agent_echo,
 )
 from conversation.filters import (
     is_meaningless_filler,
@@ -52,7 +59,9 @@ from llm import (
     LLMError,
     LLMRequest,
     LLMServiceError,
+    LLMTimeoutError,
     build_fallback_llm_provider,
+    build_primary_llm_provider,
 )
 from runtime._compat import resolve_main_attr
 from runtime.agent_loading import (
@@ -60,6 +69,15 @@ from runtime.agent_loading import (
     _build_post_admission_adapter,
 )
 from runtime.summary_runner import _finalize_and_export_post_call_summary
+from runtime.transports import (
+    AudioInputSource,
+    AudioOutputSink,
+    CallEventSink,
+    CallSessionContext,
+    LocalDesktopAudioInput,
+    LocalDesktopAudioOutput,
+    LocalDesktopCallEventSink,
+)
 from security import (
     OutputGateAction,
     OutputGateResult,
@@ -73,6 +91,15 @@ from services.gemini_llm import (
     GeminiLLM,
     GeminiLLMError,
     GeminiServiceError,
+    GeminiTimeoutError,
+)
+from services.provider_errors import (
+    STTAuthenticationError,
+    STTConfigurationError,
+    STTConnectionError,
+    STTRateLimitError,
+    TTSAuthenticationError,
+    TTSError,
 )
 from services.sarvam_stt import (
     SarvamAuthenticationError,
@@ -89,6 +116,8 @@ from services.sarvam_tts import (
     TTSResult,
     prepare_tts_text_and_language,
 )
+from services.stt_factory import build_stt_provider
+from services.tts_factory import build_tts_provider
 from storage import (
     CallMode,
     SessionOutcome,
@@ -109,10 +138,103 @@ SUSTAINED_SILENCE_CHUNKS = 30  # ~3.0 seconds at 100 ms chunks
 GEMINI_503_FALLBACK_TEXT = (
     "I am having a brief connection issue right now. Could you please say that again?"
 )
+GEMINI_TIMEOUT_FALLBACK_TEXT = "One moment, could you please repeat that?"
+GEMINI_TIMEOUT_FALLBACK_TEXT_HI = "एक मिनट, क्या आप कृपया फिर से बोल सकते हैं?"
+
+
+def _is_llm_503_error(exc: BaseException) -> bool:
+    """Return True when `exc` represents an HTTP 503 service-unavailable error."""
+    return getattr(exc, "status_code", None) == 503 or "503" in str(exc)
+
+
+def _is_llm_timeout_error(exc: BaseException) -> bool:
+    """Return True when `exc` represents a first-token or request timeout."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, LLMTimeoutError, GeminiTimeoutError)):
+        return True
+    category_val = getattr(getattr(exc, "category", None), "value", None)
+    if category_val == "timeout":
+        return True
+    return "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower()
+
+
+def _select_llm_fallback_text(
+    exc: BaseException,
+    *,
+    active_language: str | None = None,
+) -> str:
+    """Select concise spoken fallback text when primary/fallback LLM returns 503 or times out."""
+    if _is_llm_503_error(exc):
+        return GEMINI_503_FALLBACK_TEXT
+    if (active_language or "").lower().startswith("hi"):
+        return GEMINI_TIMEOUT_FALLBACK_TEXT_HI
+    return GEMINI_TIMEOUT_FALLBACK_TEXT
+
+
+def _snapshot_llm_history(gemini: Any) -> tuple[Any, list[Any] | None]:
+    """Capture a lightweight rollback snapshot of router or raw client history."""
+    snap_fn = getattr(gemini, "snapshot_history", None)
+    if callable(snap_fn):
+        return ("router", snap_fn())
+    raw_hist = getattr(gemini, "_history", None)
+    if isinstance(raw_hist, list):
+        return ("raw", list(raw_hist))
+    return ("none", None)
+
+
+def _restore_llm_history(gemini: Any, snapshot: tuple[Any, list[Any] | None]) -> None:
+    """Restore router or raw client history after pre-audio LLM cancellation."""
+    kind, data = snapshot
+    if kind == "router" and data is not None:
+        restore_fn = getattr(gemini, "restore_history", None)
+        if callable(restore_fn):
+            restore_fn(data)
+    elif kind == "raw" and data is not None:
+        raw_hist = getattr(gemini, "_history", None)
+        if isinstance(raw_hist, list):
+            raw_hist[:] = list(data)
+# Isolated background relation callouts ("bhai", "didi", etc.) captured during agent playback
+# without interrupting or matching any caller/course exempt phrase are discarded as noise.
+_PLAYBACK_AMBIENT_CALLOUT_WORDS = frozenset(
+    {
+        "bhai",
+        "bhaiya",
+        "bhaiyya",
+        "didi",
+        "behen",
+        "behan",
+        "mummy",
+        "papa",
+        "uncle",
+        "aunty",
+        "auntie",
+        "भाई",
+        "भैया",
+        "दीदी",
+        "बहन",
+        "मम्मी",
+        "पापा",
+        "अंकल",
+        "आंटी",
+    }
+)
 
 @dataclass
 class TurnLatencyMetrics:
-    """Monotonic perf_counter() timestamps and derived durations for one turn."""
+    """Monotonic perf_counter() timestamps and derived durations for one turn.
+
+    Timestamps (seconds, `time.perf_counter()`):
+    - `t_vad_speech_start`: Sarvam VAD speech_start (cleared if pre-playback stale).
+    - `t_vad_speech_end`: Sarvam VAD speech_end.
+    - `t_local_vad_speech_end`: Local VAD silence timeout instant.
+    - `t_stt_final`: Arrival of Sarvam `transcript.final`.
+    - `t_worker_dequeue`: LLM/TTS worker dequeued finalized turn.
+    - `t_llm_request` / `t_llm_lock_acquired` / `t_llm_http_headers` / `t_llm_first_sse` / `t_llm_first_token` / `t_first_sentence` / `t_llm_done`: LLM lifecycle (without double-counting sub-stages).
+    - `t_tts_request` / `t_tts_done`: Sentence 0 TTS dispatch and first audio chunk availability.
+    - `t_play_start`: First TTS chunk yielded into speaker playback.
+    - `t_audible_start`: SpeakerPlayer stream output start after hardware initialization.
+    - `t_play_done`: SpeakerPlayer stream finish timestamp.
+    - `t_playback_cleared`: Playback + post-playback echo-guard cleared timestamp.
+    """
 
     turn_id: int
     used_forced_reply: bool = False
@@ -123,14 +245,24 @@ class TurnLatencyMetrics:
     t_stt_final: float | None = None
     t_worker_dequeue: float | None = None
     t_llm_request: float | None = None
+    t_llm_lock_acquired: float | None = None
+    t_llm_http_headers: float | None = None
+    t_llm_first_sse: float | None = None
     t_llm_first_token: float | None = None
     t_first_sentence: float | None = None
     t_llm_done: float | None = None
+    llm_dns_ms: float | None = None
+    llm_tcp_connect_ms: float | None = None
+    llm_tls_handshake_ms: float | None = None
+    llm_request_send_ms: float | None = None
+    llm_server_ttfb_ms: float | None = None
+    llm_connection_reused: bool | None = None
     t_tts_request: float | None = None
     t_tts_done: float | None = None
     tts_synthesis_ms: float | None = None
     playback_duration_ms: float | None = None
     t_play_start: float | None = None
+    t_audible_start: float | None = None
     t_play_done: float | None = None
     t_playback_cleared: float | None = None
     inter_sentence_gap_ms: float | None = None
@@ -143,6 +275,8 @@ class TurnLatencyMetrics:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    llm_thought_tokens: int | None = None
+    llm_cached_tokens: int | None = None
     tts_chars: int = 0
     tts_billed_chars: int = 0
 
@@ -194,12 +328,51 @@ class TurnLatencyMetrics:
         return self._delta_ms(self.t_stt_final, self.t_llm_request)
 
     @property
+    def t_llm_first_sentence(self) -> float | None:
+        """Alias for `t_first_sentence` timestamp (first complete sentence available)."""
+        return self.t_first_sentence
+
+    @property
+    def llm_lock_wait_ms(self) -> float | None:
+        """Elapsed ms waiting to acquire the LLM client request lock."""
+        return self._non_negative_delta_ms(self.t_llm_request, self.t_llm_lock_acquired)
+
+    @property
+    def llm_http_headers_ms(self) -> float | None:
+        """Elapsed ms from LLM dispatch/lock to HTTP response headers arriving."""
+        origin = (
+            self.t_llm_lock_acquired
+            if self.t_llm_lock_acquired is not None
+            else self.t_llm_request
+        )
+        return self._non_negative_delta_ms(origin, self.t_llm_http_headers)
+
+    @property
+    def llm_first_sse_ms(self) -> float | None:
+        """Elapsed ms after HTTP headers until first raw SSE event arrives."""
+        origin = (
+            self.t_llm_http_headers
+            if self.t_llm_http_headers is not None
+            else (
+                self.t_llm_lock_acquired
+                if self.t_llm_lock_acquired is not None
+                else self.t_llm_request
+            )
+        )
+        return self._non_negative_delta_ms(origin, self.t_llm_first_sse)
+
+    @property
     def llm_ttft_ms(self) -> float | None:
         return self._delta_ms(self.t_llm_request, self.t_llm_first_token)
 
     @property
     def first_sentence_ms(self) -> float | None:
         return self._delta_ms(self.t_llm_request, self.t_first_sentence)
+
+    @property
+    def llm_sentence_split_ms(self) -> float | None:
+        """Elapsed ms assembling Sentence 0 after the first LLM text token arrives."""
+        return self._non_negative_delta_ms(self.t_llm_first_token, self.t_first_sentence)
 
     @property
     def llm_duration_ms(self) -> float | None:
@@ -214,12 +387,44 @@ class TurnLatencyMetrics:
         return self._delta_ms(self.t_stt_final, self.t_tts_done)
 
     @property
+    def first_audio_ready_ms(self) -> float | None:
+        """Elapsed ms from STT finalization until first TTS audio chunk is available."""
+        return self._delta_ms(self.t_stt_final, self.t_tts_done)
+
+    @property
     def tts_duration_ms(self) -> float | None:
+        """Sentence 0 TTS time-to-first-chunk (t_tts_request -> t_tts_done)."""
         return self._delta_ms(self.t_tts_request, self.t_tts_done)
 
     @property
     def first_audio_ms(self) -> float | None:
         return self._delta_ms(self.t_stt_final, self.t_play_start)
+
+    @property
+    def first_audible_audio_ms(self) -> float | None:
+        """Elapsed ms from STT finalization until SpeakerPlayer outputs the first block."""
+        effective_start = (
+            self.t_audible_start if self.t_audible_start is not None else self.t_play_start
+        )
+        return self._non_negative_delta_ms(self.t_stt_final, effective_start)
+
+    @property
+    def pre_audio_wait_ms(self) -> float | None:
+        """Total wait ms (LLM + splitting + first TTS chunk + output init) before audio plays."""
+        effective_start = (
+            self.t_audible_start if self.t_audible_start is not None else self.t_play_start
+        )
+        wait_origin = (
+            self.t_stt_final
+            if self.t_stt_final is not None
+            else (self.t_llm_request if self.t_llm_request is not None else self.t_tts_request)
+        )
+        return self._non_negative_delta_ms(wait_origin, effective_start)
+
+    @property
+    def actual_playback_ms(self) -> float | None:
+        """Pure speaker audio playback duration excluding pre-audio waiting."""
+        return self.playback_duration_ms
 
     @property
     def total_turn_ms(self) -> float | None:
@@ -239,15 +444,29 @@ class TurnLatencyMetrics:
             "local_vad_end_to_final_ms": self.local_vad_end_to_final_ms,
             "queue_wait_ms": self.queue_wait_ms,
             "stt_to_llm_ms": self.stt_to_llm_ms,
+            "llm_lock_wait_ms": self.llm_lock_wait_ms,
+            "llm_dns_ms": self.llm_dns_ms,
+            "llm_tcp_connect_ms": self.llm_tcp_connect_ms,
+            "llm_tls_handshake_ms": self.llm_tls_handshake_ms,
+            "llm_request_send_ms": self.llm_request_send_ms,
+            "llm_server_ttfb_ms": self.llm_server_ttfb_ms,
+            "llm_connection_reused": self.llm_connection_reused,
+            "llm_http_headers_ms": self.llm_http_headers_ms,
+            "llm_first_sse_ms": self.llm_first_sse_ms,
             "llm_ttft_ms": self.llm_ttft_ms,
+            "llm_sentence_split_ms": self.llm_sentence_split_ms,
             "first_sentence_ms": self.first_sentence_ms,
             "llm_duration_ms": self.llm_duration_ms,
             "first_tts_request_ms": self.first_tts_request_ms,
             "first_tts_ready_ms": self.first_tts_ready_ms,
+            "first_audio_ready_ms": self.first_audio_ready_ms,
             "tts_synthesis_ms": self.tts_synthesis_ms,
+            "pre_audio_wait_ms": self.pre_audio_wait_ms,
+            "actual_playback_ms": self.actual_playback_ms,
             "playback_duration_ms": self.playback_duration_ms,
             "tts_duration_ms": self.tts_duration_ms,
             "first_audio_ms": self.first_audio_ms,
+            "first_audible_audio_ms": self.first_audible_audio_ms,
             "inter_sentence_gap_ms": self.inter_sentence_gap_ms,
             "total_turn_ms": self.total_turn_ms,
             "queued_sentences": self.queued_sentences,
@@ -259,6 +478,8 @@ class TurnLatencyMetrics:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
+            "llm_thought_tokens": self.llm_thought_tokens,
+            "llm_cached_tokens": self.llm_cached_tokens,
             "tts_chars": self.tts_chars,
             "tts_billed_chars": self.tts_billed_chars,
         }
@@ -305,6 +526,7 @@ def _populate_llm_turn_metrics(
         turn_metrics.llm_model = tele.get("model")
         turn_metrics.used_fallback = bool(tele.get("used_fallback", False))
         usage = tele.get("usage")
+        timing = tele.get("timing")
     else:
         primary = getattr(gemini, "primary_provider", None)
         turn_metrics.llm_provider = getattr(primary, "provider_name", None) or (
@@ -315,11 +537,38 @@ def _populate_llm_turn_metrics(
         )
         turn_metrics.used_fallback = False
         usage = getattr(gemini, "last_usage", None)
+        timing = getattr(gemini, "last_timing", None)
+
+    if isinstance(timing, dict):
+        t_lock = timing.get("t_llm_lock_acquired")
+        t_hdrs = timing.get("t_llm_http_headers")
+        t_sse = timing.get("t_llm_first_sse")
+        if isinstance(t_lock, (int, float)):
+            turn_metrics.t_llm_lock_acquired = float(t_lock)
+        if isinstance(t_hdrs, (int, float)):
+            turn_metrics.t_llm_http_headers = float(t_hdrs)
+        if isinstance(t_sse, (int, float)):
+            turn_metrics.t_llm_first_sse = float(t_sse)
+        for field_name in (
+            "llm_dns_ms",
+            "llm_tcp_connect_ms",
+            "llm_tls_handshake_ms",
+            "llm_request_send_ms",
+            "llm_server_ttfb_ms",
+        ):
+            val = timing.get(field_name)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                setattr(turn_metrics, field_name, round(float(val), 2))
+        reused = timing.get("llm_connection_reused")
+        if isinstance(reused, bool):
+            turn_metrics.llm_connection_reused = reused
 
     if isinstance(usage, dict):
         in_tok = usage.get("input_tokens")
         out_tok = usage.get("output_tokens")
         tot_tok = usage.get("total_tokens")
+        thought_tok = usage.get("thought_tokens")
+        cached_tok = usage.get("cached_tokens")
         if isinstance(in_tok, int):
             turn_metrics.input_tokens = in_tok
         if isinstance(out_tok, int):
@@ -328,6 +577,10 @@ def _populate_llm_turn_metrics(
             turn_metrics.total_tokens = tot_tok
         elif isinstance(in_tok, int) and isinstance(out_tok, int):
             turn_metrics.total_tokens = in_tok + out_tok
+        if isinstance(thought_tok, int):
+            turn_metrics.llm_thought_tokens = thought_tok
+        if isinstance(cached_tok, int):
+            turn_metrics.llm_cached_tokens = cached_tok
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -350,14 +603,24 @@ def _print_latency_summary(latency_history: Sequence[TurnLatencyMetrics]) -> Non
     metric_specs = (
         ("speech_to_final_ms", "STT completion"),
         ("stt_to_llm_ms", "STT -> LLM"),
+        ("llm_lock_wait_ms", "LLM lock wait"),
+        ("llm_tcp_connect_ms", "LLM TCP connect"),
+        ("llm_tls_handshake_ms", "LLM TLS handshake"),
+        ("llm_request_send_ms", "LLM request send"),
+        ("llm_server_ttfb_ms", "LLM server TTFB"),
+        ("llm_http_headers_ms", "LLM HTTP headers"),
+        ("llm_first_sse_ms", "LLM first SSE"),
         ("llm_ttft_ms", "LLM TTFT"),
+        ("llm_sentence_split_ms", "LLM sentence split"),
         ("first_sentence_ms", "LLM 1st sentence"),
         ("llm_duration_ms", "LLM wall"),
         ("first_tts_ready_ms", "TTS 1st ready"),
         ("tts_synthesis_ms", "TTS synthesis"),
-        ("playback_duration_ms", "Speaker playback"),
-        ("tts_duration_ms", "TTS wall"),
-        ("first_audio_ms", "First audio (STT->Play)"),
+        ("pre_audio_wait_ms", "Pre-audio wait"),
+        ("actual_playback_ms", "Speaker playback"),
+        ("tts_duration_ms", "TTS 1st chunk TTFB"),
+        ("first_audio_ms", "First audio (STT->Yield)"),
+        ("first_audible_audio_ms", "First audible audio"),
         ("inter_sentence_gap_ms", "Inter-sentence gap"),
         ("total_turn_ms", "Total turn"),
     )
@@ -397,9 +660,27 @@ async def _safe_storage_add_message(
     interrupted: bool = False,
     privacy_blocked: bool = False,
     logger: logging.Logger,
+    event_sink: CallEventSink | None = None,
 ) -> None:
     """Persist a single transcript message without ever crashing the voice loop."""
-    if storage is None or not session_id or not message_text:
+    if not session_id or not message_text:
+        return
+    if event_sink is not None:
+        try:
+            await event_sink.on_transcript_turn(
+                session_id=session_id,
+                turn_number=turn_number,
+                speaker=speaker.value if isinstance(speaker, Speaker) else str(speaker),
+                message_text=message_text,
+                workflow_stage=workflow_stage,
+                response_source=response_source,
+                interrupted=interrupted,
+                privacy_blocked=privacy_blocked,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CallEventSink on_transcript_turn failed (turn=%s): %s", turn_number, exc)
+        return
+    if storage is None:
         return
     try:
         res = await storage.add_message(
@@ -490,9 +771,13 @@ class _TerminalPipelineDisplay:
         barge_in_controller: SentenceAwareBargeInController | None = None,
         secrets_to_redact: tuple[str, ...] = (),
         sensitive_values: tuple[str, ...] = (),
+        short_reply_end_window_seconds: float = 1.5,
+        exempt_echo_phrases: tuple[str, ...] = (),
+        show_terminal_output: bool = True,
     ) -> None:
         self._agent_name = agent_name
         self._logger = logger
+        self._show_terminal_output = bool(show_terminal_output)
         self._on_final_transcript = on_final_transcript
         self._on_final_transcript_meta = on_final_transcript_meta
         self._on_final_transcript_timing = on_final_transcript_timing
@@ -506,9 +791,34 @@ class _TerminalPipelineDisplay:
         self._sensitive_values = tuple(
             v for v in sensitive_values if isinstance(v, str) and len(v.strip()) > 2
         )
+        self._short_reply_end_window_seconds = max(0.0, float(short_reply_end_window_seconds))
+        self._exempt_echo_phrases = tuple(
+            dict.fromkeys(
+                v.strip()
+                for v in (*self._sensitive_values, *exempt_echo_phrases)
+                if isinstance(v, str) and v.strip()
+            )
+        )
         self._deferred_playback_finals: deque[
-            tuple[str, int | None, str | None, float | None, dict[str, float | None]]
+            tuple[
+                str,
+                int | None,
+                str | None,
+                float | None,
+                dict[str, float | None],
+                float,
+                int,
+                str,
+                bool,
+            ]
         ] = deque(maxlen=8)
+        self._active_agent_sentences: deque[str] = deque(maxlen=6)
+        self._acoustic_candidate_opened_ts: float | None = None
+        self._on_acoustic_candidate_closed: Callable[[], None] | None = None
+        self._playback_ended_at: float | None = None
+        self._utterance_onset_ts: dict[int, float] = {}
+        self._utterance_playback_end_ts: dict[int, float] = {}
+        self._utterance_has_post_playback_partial: set[int] = set()
         self._last_partial: str = ""
         self._last_final_key: tuple[int | None, str] | None = None
         self._last_forwarded_final_tokens: tuple[str, ...] = ()
@@ -542,12 +852,14 @@ class _TerminalPipelineDisplay:
         )
 
     def _clear_meter_line(self) -> None:
-        if self._is_tty and self._meter_visible:
+        if self._show_terminal_output and self._is_tty and self._meter_visible:
             print("\r" + (" " * 64) + "\r", end="", flush=True)
             self._meter_visible = False
 
     def print_line(self, message: str) -> None:
-        """Clear any active meter line and print a clean terminal line."""
+        """Clear any active meter line and print a clean terminal line when enabled."""
+        if not self._show_terminal_output:
+            return
         self._clear_meter_line()
         print(message, flush=True)
 
@@ -586,7 +898,7 @@ class _TerminalPipelineDisplay:
                     )
 
         now = time.monotonic()
-        if self._is_tty and (now - self._last_meter_draw) >= 0.2:
+        if self._show_terminal_output and self._is_tty and (now - self._last_meter_draw) >= 0.2:
             meter = format_volume_meter(rms)
             print(f"\r{meter} (rms={rms:6.1f})", end="", flush=True)
             self._meter_visible = True
@@ -626,6 +938,57 @@ class _TerminalPipelineDisplay:
             self._advance_stale_watermark(oldest_id)
         self._utterance_states[utterance_idx] = "started"
 
+    def bind_acoustic_close_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register callback invoked when display closes an acoustic candidate."""
+        self._on_acoustic_candidate_closed = callback
+
+    def set_active_agent_speech(self, text: str) -> None:
+        """Record text currently being spoken by the agent for playback echo filtering."""
+        cleaned = text.strip()
+        if cleaned:
+            self._active_agent_sentences.append(cleaned)
+
+    def clear_active_agent_speech(self) -> None:
+        """Clear tracked spoken agent text at turn reset."""
+        self._active_agent_sentences.clear()
+
+    def record_acoustic_candidate_opened(self, ts_perf: float | None = None) -> None:
+        """Record when acoustic playback-window STT forwarding began."""
+        self._acoustic_candidate_opened_ts = (
+            ts_perf if ts_perf is not None else time.perf_counter()
+        )
+
+    def clear_acoustic_candidate_timing(self) -> None:
+        """Clear tracked acoustic candidate opening timestamp."""
+        self._acoustic_candidate_opened_ts = None
+
+    def _close_acoustic_candidate(self, *, reason: str, utterance_idx: int | None = None) -> None:
+        """Close open playback acoustic forwarding cleanly and notify detector."""
+        self._acoustic_candidate_opened_ts = None
+        if (
+            self._barge_in_controller is not None
+            and self._barge_in_controller.is_acoustic_candidate_active
+        ):
+            self._barge_in_controller.clear_acoustic_candidate()
+            if self._on_acoustic_candidate_closed is not None:
+                self._on_acoustic_candidate_closed()
+            self._logger.info(
+                "Closed acoustic barge-in candidate (%s, utterance=%s).",
+                reason,
+                utterance_idx,
+            )
+
+    def _record_utterance_onset(self, utterance_idx: int | None, ts_perf: float) -> None:
+        if utterance_idx is None:
+            return
+        if utterance_idx not in self._utterance_onset_ts:
+            if len(self._utterance_onset_ts) >= self.MAX_TRACKED_UTTERANCES:
+                oldest = next(iter(self._utterance_onset_ts))
+                self._utterance_onset_ts.pop(oldest, None)
+                self._utterance_playback_end_ts.pop(oldest, None)
+                self._utterance_has_post_playback_partial.discard(oldest)
+            self._utterance_onset_ts[utterance_idx] = ts_perf
+
     def _promote_stale_open_to_post_playback(
         self,
         utterance_idx: int,
@@ -634,6 +997,8 @@ class _TerminalPipelineDisplay:
     ) -> None:
         """Promote a stale_open utterance to post_playback_active and clear pre-playback onsets."""
         self._utterance_states[utterance_idx] = "post_playback_active"
+        if first_partial_ts is not None:
+            self._utterance_has_post_playback_partial.add(utterance_idx)
         diag = self._utterance_diagnostics.get(utterance_idx)
         if diag is not None:
             diag.sarvam_vad_speech_start_ts = None
@@ -753,12 +1118,57 @@ class _TerminalPipelineDisplay:
                 return True
         return False
 
-    def flush_deferred_finals(self) -> None:
-        """Forward any preserved non-duplicate finals captured while playback finished its sentence."""
+    def flush_deferred_finals(
+        self,
+        *,
+        playback_end_ts: float | None = None,
+        was_interrupted: bool = False,
+    ) -> None:
+        """Forward preserved non-echo finals captured near end of playback or interrupting playback."""
+        effective_end_ts = (
+            playback_end_ts if playback_end_ts is not None else time.perf_counter()
+        )
         while self._deferred_playback_finals:
-            text, utterance_idx, language, confidence, timing = (
-                self._deferred_playback_finals.popleft()
-            )
+            (
+                text,
+                utterance_idx,
+                language,
+                confidence,
+                timing,
+                onset_ts,
+                word_count,
+                decision_reason,
+                should_interrupt,
+            ) = self._deferred_playback_finals.popleft()
+            lead_ms = round(max(0.0, effective_end_ts - onset_ts) * 1000.0, 1)
+            if not was_interrupted and not should_interrupt:
+                echo_res = is_probable_agent_echo(
+                    text,
+                    self._active_agent_sentences,
+                    exempt_phrases=self._exempt_echo_phrases,
+                )
+                if echo_res.is_echo:
+                    self._logger.info(
+                        "Discarded deferred playback echo at flush (utterance=%s, words=%d, reason=%s, overlap=%.2f): %r",
+                        utterance_idx,
+                        word_count,
+                        echo_res.reason,
+                        echo_res.overlap_ratio,
+                        self._safe_log_text(text),
+                    )
+                    continue
+                if (effective_end_ts - onset_ts) > self._short_reply_end_window_seconds:
+                    self._logger.info(
+                        "Discarded short playback transcript outside end-of-sentence window (utterance=%s, words=%d, lead_ms=%.1f, window_ms=%.1f, reason=%s): %r",
+                        utterance_idx,
+                        word_count,
+                        lead_ms,
+                        self._short_reply_end_window_seconds * 1000.0,
+                        decision_reason,
+                        self._safe_log_text(text),
+                    )
+                    continue
+
             self._record_forwarded_final(text, time.perf_counter())
             self._turn_counter += 1
             turn_id = self._turn_counter
@@ -766,8 +1176,12 @@ class _TerminalPipelineDisplay:
             self.print_line(f"\n[TURN {turn_id:03d}] Final transcript: {lang_prefix}{text}")
             self._audio_detected_shown = False
             self._logger.info(
-                "[TURN %03d] Final transcript (%s): %s",
+                "[TURN %03d] Final transcript (source=deferred_playback, utterance=%s, words=%d, lead_ms=%.1f, reason=%s, %s): %s",
                 turn_id,
+                utterance_idx,
+                word_count,
+                lead_ms,
+                decision_reason,
                 language or "unknown",
                 self._safe_log_text(text),
             )
@@ -778,7 +1192,11 @@ class _TerminalPipelineDisplay:
             if self._on_final_transcript is not None:
                 self._on_final_transcript(turn_id, text)
 
-    def mark_open_utterances_stale(self) -> None:
+    def mark_open_utterances_stale(
+        self,
+        *,
+        playback_end_ts: float | None = None,
+    ) -> None:
         """Mark pre-playback utterances stale on normal playback completion.
 
         Utterances whose speech already ended (`ended_pending_final`) are permanently
@@ -786,6 +1204,10 @@ class _TerminalPipelineDisplay:
         advance the watermark, but can be promoted to `post_playback_active` if
         post-playback speech (`partial`/`vad_speech_end`) arrives after playback ends.
         """
+        effective_end_ts = (
+            playback_end_ts if playback_end_ts is not None else time.perf_counter()
+        )
+        self._playback_ended_at = effective_end_ts
         self._local_vad_speech_start_ts = None
         self._local_vad_speech_end_ts = None
         for uid, state in list(self._utterance_states.items()):
@@ -794,6 +1216,16 @@ class _TerminalPipelineDisplay:
                 self._advance_stale_watermark(uid)
             elif state == "started":
                 self._utterance_states[uid] = "stale_open"
+                self._utterance_playback_end_ts[uid] = effective_end_ts
+                diag = self._utterance_diagnostics.get(uid)
+                if uid not in self._utterance_onset_ts:
+                    onset_guess = (
+                        (diag.sarvam_vad_speech_start_ts if diag is not None else None)
+                        or (diag.first_partial_ts if diag is not None else None)
+                        or self._acoustic_candidate_opened_ts
+                        or effective_end_ts
+                    )
+                    self._record_utterance_onset(uid, onset_guess)
                 self._advance_stale_watermark(uid)
 
     def handle_event(self, event: TranscriptEvent) -> None:
@@ -801,6 +1233,11 @@ class _TerminalPipelineDisplay:
         if event.kind == "partial":
             now_perf = time.perf_counter()
             self._track_utterance_start(event.utterance_idx)
+            if event.utterance_idx is not None and event.utterance_idx not in self._utterance_onset_ts:
+                self._record_utterance_onset(
+                    event.utterance_idx,
+                    self._acoustic_candidate_opened_ts or now_perf,
+                )
             text = sanitize_partial_transcript(event.text)
             diag = self._get_or_create_diagnostics(event.utterance_idx)
             if diag is not None:
@@ -848,6 +1285,11 @@ class _TerminalPipelineDisplay:
             self._last_partial = ""
             text = event.text.strip()
             if not text:
+                self._local_vad_speech_end_ts = None
+                self._close_acoustic_candidate(
+                    reason="empty_final",
+                    utterance_idx=event.utterance_idx,
+                )
                 return
 
             diag = (
@@ -863,6 +1305,7 @@ class _TerminalPipelineDisplay:
                 event.utterance_idx is not None
                 and event.utterance_idx in self._seen_utterance_set
             ):
+                self._local_vad_speech_end_ts = None
                 self._logger.debug(
                     "Skipping duplicate final transcript event (utterance=%s).",
                     event.utterance_idx,
@@ -880,8 +1323,10 @@ class _TerminalPipelineDisplay:
                 )
                 return
 
+            tracked_state_for_final: str | None = None
             if event.utterance_idx is not None:
                 tracked_state = self._utterance_states.pop(event.utterance_idx, None)
+                tracked_state_for_final = tracked_state
                 if tracked_state == "post_playback_active":
                     is_stale = False
                 else:
@@ -890,9 +1335,13 @@ class _TerminalPipelineDisplay:
                         and event.utterance_idx <= self._stale_watermark_idx
                     )
                 if is_stale:
+                    self._local_vad_speech_end_ts = None
                     self._record_seen_utterance(event.utterance_idx)
                     self._last_final_key = final_key
                     self._utterance_diagnostics.pop(event.utterance_idx, None)
+                    self._utterance_onset_ts.pop(event.utterance_idx, None)
+                    self._utterance_playback_end_ts.pop(event.utterance_idx, None)
+                    self._utterance_has_post_playback_partial.discard(event.utterance_idx)
                     self._emit_utterance_diagnostics(
                         diag=diag,
                         utterance_id=event.utterance_idx,
@@ -905,10 +1354,11 @@ class _TerminalPipelineDisplay:
                         outcome="stale",
                     )
                     self._logger.info(
-                        "Discarded stale pre-playback final transcript (utterance=%s, state=%s, watermark=%s).",
+                        "Discarded stale pre-playback final transcript (utterance=%s, state=%s, watermark=%s): %r",
                         event.utterance_idx,
                         tracked_state,
                         self._stale_watermark_idx,
+                        self._safe_log_text(text),
                     )
                     return
                 if (
@@ -917,9 +1367,13 @@ class _TerminalPipelineDisplay:
                     and self._is_playback_active is not None
                     and self._is_playback_active()
                 ):
+                    self._local_vad_speech_end_ts = None
                     self._record_seen_utterance(event.utterance_idx)
                     self._last_final_key = final_key
                     self._utterance_diagnostics.pop(event.utterance_idx, None)
+                    self._utterance_onset_ts.pop(event.utterance_idx, None)
+                    self._utterance_playback_end_ts.pop(event.utterance_idx, None)
+                    self._utterance_has_post_playback_partial.discard(event.utterance_idx)
                     self._emit_utterance_diagnostics(
                         diag=diag,
                         utterance_id=event.utterance_idx,
@@ -946,8 +1400,16 @@ class _TerminalPipelineDisplay:
                 and self._is_playback_active()
             ):
                 if is_punctuation_only(text) or is_meaningless_filler(text):
+                    self._local_vad_speech_end_ts = None
+                    self._close_acoustic_candidate(
+                        reason="rejected_filler",
+                        utterance_idx=event.utterance_idx,
+                    )
                     if event.utterance_idx is not None:
                         self._utterance_diagnostics.pop(event.utterance_idx, None)
+                        self._utterance_onset_ts.pop(event.utterance_idx, None)
+                        self._utterance_playback_end_ts.pop(event.utterance_idx, None)
+                        self._utterance_has_post_playback_partial.discard(event.utterance_idx)
                     self._emit_utterance_diagnostics(
                         diag=diag,
                         utterance_id=event.utterance_idx,
@@ -959,6 +1421,11 @@ class _TerminalPipelineDisplay:
                         final_arrived=True,
                         outcome="rejected_filler",
                     )
+                    self._logger.info(
+                        "Rejected meaningless filler during playback (utterance=%s): %r",
+                        event.utterance_idx,
+                        self._safe_log_text(text),
+                    )
                     return
 
                 decision = self._barge_in_controller.on_transcript_event(
@@ -967,35 +1434,95 @@ class _TerminalPipelineDisplay:
                     utterance_idx=event.utterance_idx,
                     playback_active=True,
                 )
+                onset_ts = (
+                    (diag.sarvam_vad_speech_start_ts if diag is not None else None)
+                    or (diag.first_partial_ts if diag is not None else None)
+                    or (
+                        self._utterance_onset_ts.get(event.utterance_idx)
+                        if event.utterance_idx is not None
+                        else None
+                    )
+                    or self._acoustic_candidate_opened_ts
+                    or now_perf
+                )
+                if onset_ts > now_perf:
+                    onset_ts = now_perf
                 if event.utterance_idx is not None:
                     self._record_seen_utterance(event.utterance_idx)
                     self._utterance_diagnostics.pop(event.utterance_idx, None)
+                    self._utterance_onset_ts.pop(event.utterance_idx, None)
+                    self._utterance_playback_end_ts.pop(event.utterance_idx, None)
+                    self._utterance_has_post_playback_partial.discard(event.utterance_idx)
                 self._last_final_key = final_key
 
-                if not decision.should_interrupt and (
-                    decision.meaningful_word_count <= 1 and not is_valid_short_response(text)
-                ):
-                    self._emit_utterance_diagnostics(
-                        diag=diag,
-                        utterance_id=event.utterance_idx,
-                        turn_id=None,
-                        final_ts=now_perf,
-                        final_char_count=len(text),
-                        final_language=event.language,
-                        final_language_confidence=event.language_confidence,
-                        final_arrived=True,
-                        outcome="rejected_playback_noise",
+                if not decision.should_interrupt:
+                    self._close_acoustic_candidate(
+                        reason="non_interrupt_final",
+                        utterance_idx=event.utterance_idx,
                     )
-                    self._logger.info(
-                        "Ignored short ambient/echo transcript during playback (utterance=%s): %r",
-                        event.utterance_idx,
-                        self._safe_log_text(text),
+
+                if not decision.should_interrupt:
+                    ambient_token = text.strip(" .,!?।\"'`~-").lower()
+                    if (
+                        decision.meaningful_word_count == 1
+                        and ambient_token in _PLAYBACK_AMBIENT_CALLOUT_WORDS
+                        and not any(
+                            ambient_token in ex.lower()
+                            for ex in self._exempt_echo_phrases
+                            if ex
+                        )
+                    ):
+                        self._local_vad_speech_end_ts = None
+                        self._emit_utterance_diagnostics(
+                            diag=diag,
+                            utterance_id=event.utterance_idx,
+                            turn_id=None,
+                            final_ts=now_perf,
+                            final_char_count=len(text),
+                            final_language=event.language,
+                            final_language_confidence=event.language_confidence,
+                            final_arrived=True,
+                            outcome="rejected_playback_noise",
+                        )
+                        self._logger.info(
+                            "Ignored single-word ambient callout during playback (utterance=%s): %r",
+                            event.utterance_idx,
+                            self._safe_log_text(text),
+                        )
+                        return
+
+                    echo_res = is_probable_agent_echo(
+                        text,
+                        self._active_agent_sentences,
+                        exempt_phrases=self._exempt_echo_phrases,
                     )
-                    return
+                    if echo_res.is_echo:
+                        self._local_vad_speech_end_ts = None
+                        self._emit_utterance_diagnostics(
+                            diag=diag,
+                            utterance_id=event.utterance_idx,
+                            turn_id=None,
+                            final_ts=now_perf,
+                            final_char_count=len(text),
+                            final_language=event.language,
+                            final_language_confidence=event.language_confidence,
+                            final_arrived=True,
+                            outcome="rejected_playback_echo",
+                        )
+                        self._logger.info(
+                            "Ignored probable agent-echo transcript during playback (utterance=%s, words=%d, reason=%s, overlap=%.2f): %r",
+                            event.utterance_idx,
+                            decision.meaningful_word_count,
+                            echo_res.reason,
+                            echo_res.overlap_ratio,
+                            self._safe_log_text(text),
+                        )
+                        return
 
                 if not decision.should_interrupt and self._is_playback_duplicate_turn(
                     text, now_perf
                 ):
+                    self._local_vad_speech_end_ts = None
                     self._emit_utterance_diagnostics(
                         diag=diag,
                         utterance_id=event.utterance_idx,
@@ -1043,6 +1570,14 @@ class _TerminalPipelineDisplay:
                     final_arrived=True,
                     outcome="accepted",
                 )
+                self._logger.info(
+                    "Queued deferred playback transcript (utterance=%s, words=%d, reason=%s, interrupt=%s): %r",
+                    event.utterance_idx,
+                    decision.meaningful_word_count,
+                    decision.reason,
+                    decision.should_interrupt,
+                    self._safe_log_text(text),
+                )
                 self._deferred_playback_finals.append(
                     (
                         text,
@@ -1050,11 +1585,101 @@ class _TerminalPipelineDisplay:
                         event.language,
                         event.language_confidence,
                         timing_payload,
+                        onset_ts,
+                        decision.meaningful_word_count,
+                        decision.reason,
+                        decision.should_interrupt,
                     )
                 )
                 return
 
+            recorded_onset = (
+                self._utterance_onset_ts.pop(event.utterance_idx, None)
+                if event.utterance_idx is not None
+                else None
+            )
+            recorded_pb_end = (
+                self._utterance_playback_end_ts.pop(event.utterance_idx, None)
+                if event.utterance_idx is not None
+                else None
+            )
+            has_post_pb_partial = (
+                event.utterance_idx in self._utterance_has_post_playback_partial
+                if event.utterance_idx is not None
+                else False
+            )
+            if event.utterance_idx is not None:
+                self._utterance_has_post_playback_partial.discard(event.utterance_idx)
+
+            post_words = count_meaningful_words(text)
+            if (
+                tracked_state_for_final == "post_playback_active"
+                and recorded_onset is not None
+                and recorded_pb_end is not None
+                and not has_post_pb_partial
+                and post_words < 7
+                and (recorded_pb_end - recorded_onset) > self._short_reply_end_window_seconds
+            ):
+                self._local_vad_speech_end_ts = None
+                if event.utterance_idx is not None:
+                    self._utterance_diagnostics.pop(event.utterance_idx, None)
+                self._emit_utterance_diagnostics(
+                    diag=diag,
+                    utterance_id=event.utterance_idx,
+                    turn_id=None,
+                    final_ts=now_perf,
+                    final_char_count=len(text),
+                    final_language=event.language,
+                    final_language_confidence=event.language_confidence,
+                    final_arrived=True,
+                    outcome="rejected_playback_noise",
+                )
+                self._logger.info(
+                    "Discarded delayed mid-playback short transcript outside end window (utterance=%s, words=%d, lead_ms=%.1f): %r",
+                    event.utterance_idx,
+                    post_words,
+                    (recorded_pb_end - recorded_onset) * 1000.0,
+                    self._safe_log_text(text),
+                )
+                return
+
+            if (
+                self._playback_ended_at is not None
+                and (now_perf - self._playback_ended_at) <= max(self._short_reply_end_window_seconds, 1.5)
+                and post_words < 7
+            ):
+                echo_res = is_probable_agent_echo(
+                    text,
+                    self._active_agent_sentences,
+                    exempt_phrases=self._exempt_echo_phrases,
+                )
+                if echo_res.is_echo:
+                    self._local_vad_speech_end_ts = None
+                    if event.utterance_idx is not None:
+                        self._utterance_diagnostics.pop(event.utterance_idx, None)
+                    self._emit_utterance_diagnostics(
+                        diag=diag,
+                        utterance_id=event.utterance_idx,
+                        turn_id=None,
+                        final_ts=now_perf,
+                        final_char_count=len(text),
+                        final_language=event.language,
+                        final_language_confidence=event.language_confidence,
+                        final_arrived=True,
+                        outcome="rejected_post_playback_echo",
+                    )
+                    self._logger.info(
+                        "Ignored probable post-playback echo transcript (utterance=%s, words=%d, reason=%s, overlap=%.2f): %r",
+                        event.utterance_idx,
+                        post_words,
+                        echo_res.reason,
+                        echo_res.overlap_ratio,
+                        self._safe_log_text(text),
+                    )
+                    return
+
             if is_punctuation_only(text) or is_meaningless_filler(text):
+                self._local_vad_speech_end_ts = None
                 if event.utterance_idx is not None:
                     self._utterance_diagnostics.pop(event.utterance_idx, None)
                 self._emit_utterance_diagnostics(
@@ -1135,6 +1760,8 @@ class _TerminalPipelineDisplay:
             now_perf = time.perf_counter()
             self._utterance_finalized = False
             self._track_utterance_start(event.utterance_idx)
+            if event.utterance_idx is not None:
+                self._record_utterance_onset(event.utterance_idx, now_perf)
             is_post_playback = (
                 event.utterance_idx is not None
                 and self._utterance_states.get(event.utterance_idx) == "post_playback_active"
@@ -1162,6 +1789,11 @@ class _TerminalPipelineDisplay:
             self._track_utterance_end(event.utterance_idx)
             if self._barge_in_controller is not None:
                 self._barge_in_controller.on_vad_speech_end(event.utterance_idx)
+                if self._barge_in_controller.is_acoustic_candidate_active:
+                    self._close_acoustic_candidate(
+                        reason="vad_speech_end",
+                        utterance_idx=event.utterance_idx,
+                    )
             is_post_playback = (
                 event.utterance_idx is not None
                 and self._utterance_states.get(event.utterance_idx) == "post_playback_active"
@@ -1215,6 +1847,12 @@ class _TerminalPipelineDisplay:
                 )
         self._utterance_diagnostics.clear()
         self._deferred_playback_finals.clear()
+        self._utterance_onset_ts.clear()
+        self._utterance_playback_end_ts.clear()
+        self._utterance_has_post_playback_partial.clear()
+        self._acoustic_candidate_opened_ts = None
+        self._playback_ended_at = None
+        self._active_agent_sentences.clear()
         if self._barge_in_controller is not None:
             self._barge_in_controller.clear_playback_state()
         self._local_vad_speech_start_ts = None
@@ -1278,12 +1916,22 @@ async def _gate_microphone_audio(
     post_speech_tail_chunks: int = 0,
     on_vad_speech_start: Callable[[], Any] | None = None,
     on_vad_speech_end: Callable[[], Any] | None = None,
+    candidate_silence_timeout_ms: int = 600,
+    chunk_duration_ms: int = 100,
+    noise_canceller: RealtimeNoiseCanceller | None = None,
 ) -> None:
-    """Apply local VAD, half-duplex echo suppression, and barge-in detection."""
+    """Apply real-time noise cancellation, local VAD, half-duplex echo suppression, and barge-in."""
     suppressed_chunks = 0
     was_suppressing = False
     interrupted_turn_key: tuple[int, int | None] | None = None
     trailing_silence_remaining = 0
+    candidate_silence_ms = 0
+    if (
+        display is not None
+        and barge_in is not None
+        and hasattr(display, "bind_acoustic_close_callback")
+    ):
+        display.bind_acoustic_close_callback(barge_in.reset)
 
     try:
         while not stop_event.is_set():
@@ -1293,8 +1941,17 @@ async def _gate_microphone_audio(
                 continue
 
             if chunk is None:
+                if noise_canceller is not None and noise_canceller.enabled:
+                    flushed = noise_canceller.flush()
+                    if flushed:
+                        _push_bounded(stt_audio_queue, flushed)
                 _push_bounded(stt_audio_queue, None)
                 break
+
+            if noise_canceller is not None and noise_canceller.enabled:
+                chunk = noise_canceller.process_pcm_chunk(chunk)
+                if not chunk:
+                    continue
 
             if playback_active.is_set():
                 trailing_silence_remaining = 0
@@ -1305,9 +1962,41 @@ async def _gate_microphone_audio(
                     barge_in_controller is not None
                     and barge_in_controller.is_acoustic_candidate_active
                 ):
+                    if (
+                        barge_in is not None
+                        and barge_in.enabled
+                        and candidate_silence_timeout_ms > 0
+                    ):
+                        pb_rms = speaker.current_playback_rms if speaker is not None else 0.0
+                        is_cand_speech, cand_rms, cand_floor = barge_in.is_chunk_speech_candidate(
+                            chunk, playback_rms=pb_rms
+                        )
+                        if is_cand_speech:
+                            candidate_silence_ms = 0
+                        else:
+                            candidate_silence_ms += max(10, int(chunk_duration_ms))
+                            if candidate_silence_ms >= candidate_silence_timeout_ms:
+                                barge_in_controller.clear_acoustic_candidate()
+                                if display is not None and hasattr(
+                                    display, "clear_acoustic_candidate_timing"
+                                ):
+                                    display.clear_acoustic_candidate_timing()
+                                barge_in.reset()
+                                candidate_silence_ms = 0
+                                logger.info(
+                                    "Closed acoustic barge-in candidate after silence timeout (%d ms; mic_rms=%.1f, playback_rms=%.1f, threshold=%.1f).",
+                                    candidate_silence_timeout_ms,
+                                    cand_rms,
+                                    pb_rms,
+                                    cand_floor,
+                                )
+                                suppressed_chunks += 1
+                                was_suppressing = True
+                                continue
                     _push_bounded(stt_audio_queue, chunk)
                     continue
 
+                candidate_silence_ms = 0
                 turn_key = (
                     (state_manager.generation_id, state_manager.active_turn_id)
                     if state_manager is not None
@@ -1334,7 +2023,12 @@ async def _gate_microphone_audio(
                     )
                     if triggered:
                         if barge_in_controller is not None:
+                            candidate_silence_ms = 0
                             barge_in_controller.mark_acoustic_candidate()
+                            if display is not None and hasattr(
+                                display, "record_acoustic_candidate_opened"
+                            ):
+                                display.record_acoustic_candidate_opened()
                             logger.info(
                                 "Acoustic speech candidate detected during playback; forwarding to STT for sentence-aware evaluation (preserved_chunks=%d).",
                                 len(preserved),
@@ -1393,6 +2087,11 @@ async def _gate_microphone_audio(
                 )
                 suppressed_chunks = 0
                 was_suppressing = False
+                if vad is not None:
+                    if hasattr(vad, "on_playback_ended"):
+                        vad.on_playback_ended()
+                    else:
+                        vad.reset()
                 if barge_in is not None:
                     barge_in.reset()
 
@@ -1480,7 +2179,12 @@ def _tts_accepts_language_code(tts: Any) -> bool:
         cached = None
 
     try:
-        synth_params = inspect.signature(tts.synthesize).parameters
+        synth_fn = getattr(tts, "synthesize", None) or getattr(
+            tts, "synthesize_stream", None
+        )
+        if not callable(synth_fn):
+            return False
+        synth_params = inspect.signature(synth_fn).parameters
         accepts = "language_code" in synth_params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in synth_params.values()
         )
@@ -1517,6 +2221,96 @@ def _prepare_tts_call_args(
         or resolved_lang != "en-IN"
     )
     return prepared_text, resolved_lang, pass_lang
+
+
+def _split_tts_sentences(text: str) -> list[str]:
+    """Split TTS text using the canonical runtime IncrementalSentenceSplitter config."""
+    splitter = IncrementalSentenceSplitter(
+        max_chars=165,
+        soft_split_min_chars=75,
+        first_chunk_soft_split_min_chars=24,
+    )
+    sentences = [chunk.strip() for chunk in splitter.push(text) if chunk.strip()]
+    tail = (splitter.flush() or "").strip()
+    if tail:
+        sentences.append(tail)
+    if not sentences and text.strip():
+        sentences = [text.strip()]
+    return sentences
+
+
+def _build_startup_prewarm_phrases(
+    *,
+    opening_greeting: str | None = None,
+    split_opening: bool = False,
+    runtime_metadata: Mapping[str, Any] | None = None,
+    include_backchannel_phrases: bool = True,
+) -> list[str]:
+    """Build deduplicated startup prewarm phrases using runtime-identical chunk splitting."""
+    phrases: list[str] = []
+
+    def _add_phrase(raw_text: Any, *, split: bool) -> None:
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return
+        if split:
+            phrases.extend(_split_tts_sentences(raw_text))
+        else:
+            phrases.append(raw_text.strip())
+
+    _add_phrase(opening_greeting, split=split_opening)
+    if isinstance(runtime_metadata, Mapping):
+        # Deterministic fast replies are spoken through _speak_tts_text with barge_in_controller
+        # enabled, which always splits via IncrementalSentenceSplitter.
+        _add_phrase(runtime_metadata.get("stage_1b_fast_reply"), split=True)
+        _add_phrase(runtime_metadata.get("stage_2_fast_reply"), split=True)
+        _add_phrase(runtime_metadata.get("stage_3_fast_reply"), split=True)
+    if include_backchannel_phrases:
+        phrases.extend(("ठीक है।", "Okay."))
+    phrases.append("कोई बात नहीं। असुविधा के लिए क्षमा कीजिए। धन्यवाद।")
+    return list(dict.fromkeys(phrases))
+
+
+def _record_speaker_play_result(
+    latency_metrics: TurnLatencyMetrics | None,
+    play_res: Any,
+    *,
+    t_fallback_start: float | None,
+    t_fallback_done: float,
+) -> None:
+    """Record SpeakerPlayer start/end timestamps without counting LLM or TTS waits."""
+    if latency_metrics is None:
+        return
+    started_at_perf = getattr(play_res, "started_at_perf", None)
+    completed_at_perf = getattr(play_res, "completed_at_perf", None)
+    wall_ms = getattr(play_res, "playback_wall_ms", None)
+
+    effective_done = (
+        float(completed_at_perf)
+        if isinstance(completed_at_perf, (int, float))
+        else t_fallback_done
+    )
+    if latency_metrics.t_audible_start is None:
+        if isinstance(started_at_perf, (int, float)):
+            latency_metrics.t_audible_start = float(started_at_perf)
+        elif latency_metrics.t_play_start is not None:
+            latency_metrics.t_audible_start = latency_metrics.t_play_start
+        elif t_fallback_start is not None:
+            latency_metrics.t_audible_start = t_fallback_start
+
+    if isinstance(wall_ms, (int, float)):
+        segment_ms = max(0.0, float(wall_ms))
+    elif isinstance(started_at_perf, (int, float)):
+        segment_ms = max(0.0, (effective_done - float(started_at_perf)) * 1000.0)
+    elif t_fallback_start is not None:
+        segment_ms = max(0.0, (effective_done - t_fallback_start) * 1000.0)
+    else:
+        segment_ms = 0.0
+
+    latency_metrics.t_play_done = effective_done
+    latency_metrics.playback_duration_ms = round(
+        (latency_metrics.playback_duration_ms or 0.0) + segment_ms,
+        2,
+    )
 
 
 async def _cancel_prefetch_task(task: asyncio.Task[Any] | None) -> None:
@@ -1589,33 +2383,28 @@ async def _speak_tts_text(
         split_sentences if split_sentences is not None else (barge_in_controller is not None)
     )
     if should_split:
-        splitter = IncrementalSentenceSplitter(
-            max_chars=165,
-            soft_split_min_chars=75,
-            first_chunk_soft_split_min_chars=24,
-        )
-        sentences = [s.strip() for s in splitter.push(reply) if s.strip()]
-        tail = (splitter.flush() or "").strip()
-        if tail:
-            sentences.append(tail)
-        if not sentences:
-            sentences = [reply]
+        sentences = _split_tts_sentences(reply)
     else:
         sentences = [reply]
 
     accepts_lang = _tts_accepts_language_code(tts)
     turn_hindi_seen = language_code == "hi-IN"
+    inner_speaker = getattr(speaker, "unwrapped", speaker)
     use_ws_stream = (
         callable(getattr(tts, "synthesize_stream", None))
-        and callable(getattr(speaker, "play_stream", None))
+        and callable(getattr(inner_speaker, "play_stream", None))
     )
 
     if use_ws_stream:
         playback_started = False
         was_interrupted = False
+        t_first_yield: float | None = None
+        t_play_call_done: float | None = None
+        if isinstance(display, _TerminalPipelineDisplay):
+            display.clear_active_agent_speech()
 
         async def _iter_text_ws_chunks() -> AsyncIterator[TTSResult]:
-            nonlocal turn_hindi_seen, playback_started, was_interrupted
+            nonlocal turn_hindi_seen, playback_started, was_interrupted, t_first_yield
             for sent_idx, sentence_text in enumerate(sentences):
                 if not active_state.is_generation_current(gen_id):
                     was_interrupted = True
@@ -1670,6 +2459,8 @@ async def _speak_tts_text(
                     if not sent_emitted:
                         sent_emitted = True
                         sent_cache_hit = bool(getattr(sub_chunk, "cache_hit", False))
+                        if isinstance(display, _TerminalPipelineDisplay):
+                            display.set_active_agent_speech(prepared_text)
                     if latency_metrics is not None and latency_metrics.t_tts_done is None:
                         latency_metrics.t_tts_done = time.perf_counter()
                     if not playback_started:
@@ -1683,8 +2474,9 @@ async def _speak_tts_text(
                         )
                         playback_active.set()
                         display.print_line(f"[{turn_label}] Playing {agent_name}'s voice...")
+                        t_first_yield = time.perf_counter()
                         if latency_metrics is not None:
-                            latency_metrics.t_play_start = time.perf_counter()
+                            latency_metrics.t_play_start = t_first_yield
                     yield sub_chunk
                 if sent_emitted:
                     _record_tts_chars(
@@ -1702,7 +2494,6 @@ async def _speak_tts_text(
                     )
 
         try:
-            t_play_call_start = time.perf_counter()
             play_res = await speaker.play_stream(
                 _iter_text_ws_chunks(),
                 turn_id=turn_id,
@@ -1715,11 +2506,12 @@ async def _speak_tts_text(
                 ),
             )
             t_play_call_done = time.perf_counter()
-            if latency_metrics is not None and playback_started:
-                latency_metrics.t_play_done = t_play_call_done
-                latency_metrics.playback_duration_ms = round(
-                    (t_play_call_done - t_play_call_start) * 1000.0,
-                    2,
+            if playback_started:
+                _record_speaker_play_result(
+                    latency_metrics,
+                    play_res,
+                    t_fallback_start=t_first_yield,
+                    t_fallback_done=t_play_call_done,
                 )
             if bool(getattr(play_res, "interrupted", False)) or (
                 not active_state.is_generation_current(gen_id)
@@ -1747,9 +2539,12 @@ async def _speak_tts_text(
                 display.print_line(f"[{turn_label}] Playback completed.\n")
                 if post_playback_delay_s > 0:
                     await asyncio.sleep(post_playback_delay_s)
-                mark_stale = getattr(display, "mark_open_utterances_stale", None)
-                if callable(mark_stale):
-                    mark_stale()
+                if isinstance(display, _TerminalPipelineDisplay):
+                    display.mark_open_utterances_stale(playback_end_ts=t_play_call_done)
+                else:
+                    mark_stale = getattr(display, "mark_open_utterances_stale", None)
+                    if callable(mark_stale):
+                        mark_stale()
                 _safe_transition(
                     active_state,
                     ConversationState.LISTENING,
@@ -1757,7 +2552,7 @@ async def _speak_tts_text(
                 )
                 display.print_line(f"{agent_name} is listening...")
             return True, was_interrupted
-        except SarvamTTSError as exc:
+        except TTSError as exc:
             display.print_line(f"[{turn_label}] TTS failed: {exc}\n")
             _safe_transition(
                 active_state,
@@ -1793,9 +2588,15 @@ async def _speak_tts_text(
             playback_active.clear()
             if barge_in_controller is not None:
                 barge_in_controller.clear_playback_state()
-            flush_fn = getattr(display, "flush_deferred_finals", None)
-            if callable(flush_fn):
-                flush_fn()
+            if isinstance(display, _TerminalPipelineDisplay):
+                display.flush_deferred_finals(
+                    playback_end_ts=t_play_call_done,
+                    was_interrupted=was_interrupted,
+                )
+            else:
+                flush_fn = getattr(display, "flush_deferred_finals", None)
+                if callable(flush_fn):
+                    flush_fn()
             if latency_metrics is not None:
                 latency_metrics.t_playback_cleared = time.perf_counter()
 
@@ -1825,6 +2626,8 @@ async def _speak_tts_text(
     playback_started = False
     prev_play_done: float | None = None
     pending_prefetch: asyncio.Task[tuple[Any | None, float, float]] | None = None
+    if isinstance(display, _TerminalPipelineDisplay):
+        display.clear_active_agent_speech()
     try:
         for sent_idx, sentence_text in enumerate(sentences):
             if not active_state.is_generation_current(gen_id):
@@ -1876,7 +2679,7 @@ async def _speak_tts_text(
                         + (t_synth_done - t_synth_start) * 1000.0,
                         2,
                     )
-            except SarvamTTSError as exc:
+            except TTSError as exc:
                 display.print_line(f"[{turn_label}] TTS failed: {exc}\n")
                 _safe_transition(
                     active_state,
@@ -1951,6 +2754,8 @@ async def _speak_tts_text(
                 )
 
             t_play_call_start = time.perf_counter()
+            if isinstance(display, _TerminalPipelineDisplay):
+                display.set_active_agent_speech(sentence_text)
             play_res = await speaker.play(
                 tts_result.samples,
                 tts_result.sample_rate,
@@ -1966,13 +2771,12 @@ async def _speak_tts_text(
             )
             t_play_call_done = time.perf_counter()
             prev_play_done = t_play_call_done
-            if latency_metrics is not None:
-                latency_metrics.t_play_done = t_play_call_done
-                latency_metrics.playback_duration_ms = round(
-                    (latency_metrics.playback_duration_ms or 0.0)
-                    + (t_play_call_done - t_play_call_start) * 1000.0,
-                    2,
-                )
+            _record_speaker_play_result(
+                latency_metrics,
+                play_res,
+                t_fallback_start=t_play_call_start,
+                t_fallback_done=t_play_call_done,
+            )
             if bool(getattr(play_res, "interrupted", False)) or (
                 not active_state.is_generation_current(gen_id)
             ):
@@ -2018,9 +2822,12 @@ async def _speak_tts_text(
             display.print_line(f"[{turn_label}] Playback completed.\n")
             if post_playback_delay_s > 0:
                 await asyncio.sleep(post_playback_delay_s)
-            mark_stale = getattr(display, "mark_open_utterances_stale", None)
-            if callable(mark_stale):
-                mark_stale()
+            if isinstance(display, _TerminalPipelineDisplay):
+                display.mark_open_utterances_stale(playback_end_ts=prev_play_done)
+            else:
+                mark_stale = getattr(display, "mark_open_utterances_stale", None)
+                if callable(mark_stale):
+                    mark_stale()
     except SpeakerPlaybackError as exc:
         display.print_line(f"[{turn_label}] Playback failed: {exc}\n")
         logger.error(
@@ -2041,9 +2848,15 @@ async def _speak_tts_text(
         playback_active.clear()
         if barge_in_controller is not None:
             barge_in_controller.clear_playback_state()
-        flush_fn = getattr(display, "flush_deferred_finals", None)
-        if callable(flush_fn):
-            flush_fn()
+        if isinstance(display, _TerminalPipelineDisplay):
+            display.flush_deferred_finals(
+                playback_end_ts=prev_play_done,
+                was_interrupted=was_interrupted,
+            )
+        else:
+            flush_fn = getattr(display, "flush_deferred_finals", None)
+            if callable(flush_fn):
+                flush_fn()
         if latency_metrics is not None:
             latency_metrics.t_playback_cleared = time.perf_counter()
 
@@ -2084,7 +2897,9 @@ async def _speak_tts_stream(
     language_code: str | None = None,
     barge_in_controller: SentenceAwareBargeInController | None = None,
     tts_totals: dict[str, int] | None = None,
+    backchannel_enabled: bool = True,
     backchannel_delay_seconds: float = 1.35,
+    on_reply_audio_start: Callable[[], None] | None = None,
 ) -> tuple[Any | None, bool, bool]:
     """Run 3-worker streaming pipeline (LLM+Splitter -> TTS -> Speaker).
 
@@ -2093,9 +2908,10 @@ async def _speak_tts_stream(
     all sentences of the turn and drains turn-local queues on cancellation.
     """
     turn_label = f"TURN {turn_id:03d}"
+    inner_speaker = getattr(speaker, "unwrapped", speaker)
     use_ws_stream = (
         callable(getattr(tts, "synthesize_stream", None))
-        and callable(getattr(speaker, "play_stream", None))
+        and callable(getattr(inner_speaker, "play_stream", None))
     )
     sentence_queue: asyncio.Queue[tuple[int, int, str] | None] = asyncio.Queue(maxsize=8)
     # Cap audio_queue at 1 in REST-prefetch mode; allow small burst buffer (6) in WS PCM chunk mode.
@@ -2116,6 +2932,26 @@ async def _speak_tts_stream(
     was_interrupted = False
     llm_error: BaseException | None = None
     security_blocked_fallback: str | None = None
+    real_audio_ready = asyncio.Event()
+    bc_started = asyncio.Event()
+    bc_finished = asyncio.Event()
+    has_backchannel_task = (
+        bool(backchannel_enabled)
+        and callable(getattr(tts, "get_cached_backchannel", None))
+        and speaker is not None
+    )
+    if not has_backchannel_task:
+        bc_finished.set()
+
+    def _signal_real_audio_ready() -> None:
+        if not real_audio_ready.is_set():
+            real_audio_ready.set()
+        if (
+            task_bc is not None
+            and not task_bc.done()
+            and not bc_started.is_set()
+        ):
+            task_bc.cancel()
 
     def _still_valid() -> bool:
         return (
@@ -2316,6 +3152,7 @@ async def _speak_tts_stream(
                     continue
                 if resolved_lang == "hi-IN":
                     turn_hindi_seen = True
+                streamed_sentence_map[seq] = prepared_sentence
 
                 try:
                     t_synth_start = time.perf_counter()
@@ -2353,6 +3190,7 @@ async def _speak_tts_stream(
                                     )
                                     if seq == 0:
                                         latency_metrics.t_tts_done = time.perf_counter()
+                                        _signal_real_audio_ready()
                                         display.print_line(f"[{turn_label}] TTS audio generated successfully.")
                                 while True:
                                     if not _still_valid() or (
@@ -2402,7 +3240,7 @@ async def _speak_tts_stream(
                         + (t_synth_done - t_synth_start) * 1000.0,
                         2,
                     )
-                except SarvamTTSError as exc:
+                except TTSError as exc:
                     latency_metrics.tts_failures += 1
                     tts_failed = True
                     display.print_line(f"[{turn_label}] TTS failed: {exc}\n")
@@ -2427,6 +3265,7 @@ async def _speak_tts_stream(
                 )
                 if seq == 0:
                     latency_metrics.t_tts_done = time.perf_counter()
+                    _signal_real_audio_ready()
                     display.print_line(f"[{turn_label}] TTS audio generated successfully.")
                 while True:
                     if not _still_valid() or (
@@ -2467,10 +3306,15 @@ async def _speak_tts_stream(
                             break
                         await asyncio.sleep(0.01)
 
+    streamed_sentence_map: dict[int, str] = {}
+
     async def _task_c_playback() -> None:
         nonlocal playback_error, was_interrupted
         playback_started = False
         prev_play_done: float | None = None
+        t_play_done_ts: float | None = None
+        if isinstance(display, _TerminalPipelineDisplay):
+            display.clear_active_agent_speech()
         try:
             if tts is None or speaker is None:
                 _safe_transition(
@@ -2484,9 +3328,10 @@ async def _speak_tts_stream(
 
             if use_ws_stream:
                 prev_seq: int | None = None
+                t_first_yield: float | None = None
 
                 async def _iter_streamed_chunks() -> Any:
-                    nonlocal playback_started, prev_seq, was_interrupted
+                    nonlocal playback_started, prev_seq, was_interrupted, t_first_yield
                     while True:
                         item = await audio_queue.get()
                         if item is None:
@@ -2510,9 +3355,21 @@ async def _speak_tts_stream(
                                 f"[{turn_label}] Playback paused at sentence boundary for student.\n"
                             )
                             break
+                        if prev_seq != seq and isinstance(display, _TerminalPipelineDisplay):
+                            sent_txt = streamed_sentence_map.get(seq)
+                            if sent_txt:
+                                display.set_active_agent_speech(sent_txt)
                         prev_seq = seq
                         if not playback_started:
+                            _signal_real_audio_ready()
+                            if bc_started.is_set() and not bc_finished.is_set():
+                                try:
+                                    await asyncio.wait_for(bc_finished.wait(), timeout=0.5)
+                                except asyncio.TimeoutError:
+                                    pass
                             playback_started = True
+                            if callable(on_reply_audio_start):
+                                on_reply_audio_start()
                             _safe_transition(
                                 active_state,
                                 ConversationState.SPEAKING,
@@ -2521,13 +3378,13 @@ async def _speak_tts_stream(
                             )
                             playback_active.set()
                             display.print_line(f"[{turn_label}] Playing {agent_name}'s voice...")
-                            latency_metrics.t_play_start = time.perf_counter()
+                            t_first_yield = time.perf_counter()
+                            latency_metrics.t_play_start = t_first_yield
                         else:
                             playback_active.set()
                         yield tts_result
 
                 try:
-                    t_play_call_start = time.perf_counter()
                     play_res = await speaker.play_stream(
                         _iter_streamed_chunks(),
                         turn_id=turn_id,
@@ -2541,11 +3398,7 @@ async def _speak_tts_stream(
                         ),
                     )
                     t_play_call_done = time.perf_counter()
-                    latency_metrics.playback_duration_ms = round(
-                        (latency_metrics.playback_duration_ms or 0.0)
-                        + (t_play_call_done - t_play_call_start) * 1000.0,
-                        2,
-                    )
+                    t_play_done_ts = t_play_call_done
                 except SpeakerPlaybackError as exc:
                     playback_error = True
                     logger.error(
@@ -2556,7 +3409,15 @@ async def _speak_tts_stream(
                     play_res = None
 
                 if play_res is not None:
-                    latency_metrics.t_play_done = time.perf_counter()
+                    if playback_started:
+                        _record_speaker_play_result(
+                            latency_metrics,
+                            play_res,
+                            t_fallback_start=t_first_yield,
+                            t_fallback_done=t_play_call_done,
+                        )
+                    else:
+                        latency_metrics.t_play_done = time.perf_counter()
                     if bool(getattr(play_res, "interrupted", False)) or not _still_valid():
                         if (
                             barge_in_controller is not None
@@ -2593,7 +3454,15 @@ async def _speak_tts_stream(
                         break
 
                     if not playback_started:
+                        _signal_real_audio_ready()
+                        if bc_started.is_set() and not bc_finished.is_set():
+                            try:
+                                await asyncio.wait_for(bc_finished.wait(), timeout=0.5)
+                            except asyncio.TimeoutError:
+                                pass
                         playback_started = True
+                        if callable(on_reply_audio_start):
+                            on_reply_audio_start()
                         _safe_transition(
                             active_state,
                             ConversationState.SPEAKING,
@@ -2613,6 +3482,10 @@ async def _speak_tts_stream(
 
                     try:
                         t_play_call_start = time.perf_counter()
+                        if isinstance(display, _TerminalPipelineDisplay):
+                            sent_txt = streamed_sentence_map.get(_seq)
+                            if sent_txt:
+                                display.set_active_agent_speech(sent_txt)
                         play_res = await speaker.play(
                             tts_result.samples,
                             tts_result.sample_rate,
@@ -2629,10 +3502,11 @@ async def _speak_tts_stream(
                             ),
                         )
                         t_play_call_done = time.perf_counter()
-                        latency_metrics.playback_duration_ms = round(
-                            (latency_metrics.playback_duration_ms or 0.0)
-                            + (t_play_call_done - t_play_call_start) * 1000.0,
-                            2,
+                        _record_speaker_play_result(
+                            latency_metrics,
+                            play_res,
+                            t_fallback_start=t_play_call_start,
+                            t_fallback_done=t_play_call_done,
                         )
                     except SpeakerPlaybackError as exc:
                         playback_error = True
@@ -2644,6 +3518,7 @@ async def _speak_tts_stream(
                         break
 
                     prev_play_done = time.perf_counter()
+                    t_play_done_ts = prev_play_done
                     latency_metrics.t_play_done = prev_play_done
                     if bool(getattr(play_res, "interrupted", False)) or not _still_valid():
                         if (
@@ -2675,9 +3550,12 @@ async def _speak_tts_stream(
                 display.print_line(f"[{turn_label}] Playback completed.\n")
                 if post_playback_delay_s > 0:
                     await asyncio.sleep(post_playback_delay_s)
-                mark_stale = getattr(display, "mark_open_utterances_stale", None)
-                if callable(mark_stale):
-                    mark_stale()
+                if isinstance(display, _TerminalPipelineDisplay):
+                    display.mark_open_utterances_stale(playback_end_ts=t_play_done_ts)
+                else:
+                    mark_stale = getattr(display, "mark_open_utterances_stale", None)
+                    if callable(mark_stale):
+                        mark_stale()
         except asyncio.CancelledError:
             was_interrupted = True
             raise
@@ -2685,9 +3563,15 @@ async def _speak_tts_stream(
             playback_active.clear()
             if barge_in_controller is not None:
                 barge_in_controller.clear_playback_state()
-            flush_fn = getattr(display, "flush_deferred_finals", None)
-            if callable(flush_fn):
-                flush_fn()
+            if isinstance(display, _TerminalPipelineDisplay):
+                display.flush_deferred_finals(
+                    playback_end_ts=t_play_done_ts,
+                    was_interrupted=was_interrupted,
+                )
+            else:
+                flush_fn = getattr(display, "flush_deferred_finals", None)
+                if callable(flush_fn):
+                    flush_fn()
             latency_metrics.t_playback_cleared = time.perf_counter()
             if (
                 not was_interrupted
@@ -2725,21 +3609,27 @@ async def _speak_tts_stream(
     async def _task_backchannel() -> None:
         get_bc = getattr(tts, "get_cached_backchannel", None)
         if not callable(get_bc) or speaker is None:
-            return
-        await asyncio.sleep(max(0.0, float(backchannel_delay_seconds)))
-        if (
-            first_sentence_queued
-            or not sentence_queue.empty()
-            or not _still_valid()
-            or playback_active.is_set()
-            or (barge_in_controller is not None and barge_in_controller.is_interruption_pending)
-        ):
-            return
-        bc_audio = get_bc(language_code=language_code)
-        if bc_audio is None:
+            bc_finished.set()
             return
         bc_active = False
         try:
+            await asyncio.sleep(max(0.0, float(backchannel_delay_seconds)))
+            if (
+                first_sentence_queued
+                or not sentence_queue.empty()
+                or real_audio_ready.is_set()
+                or not _still_valid()
+                or playback_active.is_set()
+                or (
+                    barge_in_controller is not None
+                    and barge_in_controller.is_interruption_pending
+                )
+            ):
+                return
+            bc_audio = get_bc(language_code=language_code)
+            if bc_audio is None or real_audio_ready.is_set():
+                return
+            bc_started.set()
             playback_active.set()
             bc_active = True
             await speaker.play(
@@ -2750,20 +3640,33 @@ async def _speak_tts_stream(
                 should_continue=lambda gid=gen_id: (
                     active_state.is_generation_current(gid)
                     and not active_engine.wrong_person_detected()
+                    and not real_audio_ready.is_set()
+                    and not (
+                        barge_in_controller is not None
+                        and barge_in_controller.is_interruption_pending
+                    )
                 ),
             )
+        except asyncio.CancelledError:
+            raise
         except Exception:  # noqa: BLE001
             pass
         finally:
-            if bc_active and active_state.state != ConversationState.SPEAKING:
+            if (
+                bc_active
+                and active_state.state != ConversationState.SPEAKING
+                and not real_audio_ready.is_set()
+            ):
                 playback_active.clear()
+            bc_finished.set()
 
+    task_bc: asyncio.Task[None] | None = None
     task_a = asyncio.create_task(_task_a_llm_and_split(), name=f"stream-llm-{turn_id}")
     task_b = asyncio.create_task(_task_b_tts(), name=f"stream-tts-{turn_id}")
     task_c = asyncio.create_task(_task_c_playback(), name=f"stream-play-{turn_id}")
-    task_bc: asyncio.Task[None] | None = (
+    task_bc = (
         asyncio.create_task(_task_backchannel(), name=f"stream-bc-{turn_id}")
-        if callable(getattr(tts, "get_cached_backchannel", None)) and speaker is not None
+        if has_backchannel_task
         else None
     )
 
@@ -2884,10 +3787,14 @@ async def _llm_tts_worker(
     opening_greeting: str | None = None,
     fallback_opening_greeting: str | None = None,
     proactive_opening: bool | None = None,
+    backchannel_enabled: bool = False,
     backchannel_delay_seconds: float = 1.35,
     call_metrics: list[TurnLatencyMetrics] | None = None,
     call_tts_totals: dict[str, int] | None = None,
     call_extra_usage: dict[str, int] | None = None,
+    coalesce_waiting_transcripts: bool | None = None,
+    pending_turn_control: dict[str, Any] | None = None,
+    event_sink: CallEventSink | None = None,
 ) -> None:
     """Process finalized turns in order with generation-ID staleness protection."""
     active_state = state_manager or ConversationStateManager()
@@ -2896,6 +3803,11 @@ async def _llm_tts_worker(
         latency_history if latency_history is not None else deque(maxlen=20)
     )
     tts_totals_acc = call_tts_totals if call_tts_totals is not None else {}
+    effective_coalesce = (
+        bool(coalesce_waiting_transcripts)
+        if coalesce_waiting_transcripts is not None
+        else (turn_stt_timestamps is not None)
+    )
     if active_state.state == ConversationState.IDLE:
         active_state.transition(ConversationState.LISTENING, reason="worker ready")
     identity_redacted = False
@@ -2915,6 +3827,7 @@ async def _llm_tts_worker(
         role_adapter=workflow,
         is_generation_current=active_state.is_generation_current,
         static_503_fallback_text=GEMINI_503_FALLBACK_TEXT,
+        static_timeout_fallback_text=GEMINI_TIMEOUT_FALLBACK_TEXT,
     )
 
     static_general_runtime_context = (
@@ -2924,13 +3837,26 @@ async def _llm_tts_worker(
     )
 
     def _schedule_storage(coro: Any) -> None:
-        if storage is None or not session_id:
+        if (storage is None and event_sink is None) or not session_id:
             coro.close()
             return
         task = asyncio.create_task(coro)
         if pending_storage_tasks is not None:
             pending_storage_tasks.add(task)
             task.add_done_callback(pending_storage_tasks.discard)
+
+    def _emit_turn_latency(metrics_obj: TurnLatencyMetrics) -> None:
+        if call_metrics is not None:
+            call_metrics.append(metrics_obj)
+        payload = metrics_obj.to_log_dict()
+        logger.info("%s", json.dumps(payload))
+        if event_sink is not None and session_id:
+            _schedule_storage(
+                event_sink.on_latency_turn(
+                    session_id=session_id,
+                    metrics=payload,
+                )
+            )
 
     try:
         adapter_opening_played = False
@@ -2977,6 +3903,7 @@ async def _llm_tts_worker(
                             interrupted=(not opening_ok) or opening_interrupted,
                             privacy_blocked=False,
                             logger=logger,
+                            event_sink=event_sink,
                         )
                     )
                     if opening_ok and not opening_interrupted:
@@ -3131,6 +4058,7 @@ async def _llm_tts_worker(
                                 interrupted=opening_interrupted,
                                 privacy_blocked=False,
                                 logger=logger,
+                                event_sink=event_sink,
                             )
                         )
                     if opening_ok and not opening_interrupted:
@@ -3147,105 +4075,203 @@ async def _llm_tts_worker(
 
         silence_prompts_sent = 0
         last_agent_turn_playback_ts: float | None = None
+        carried_items: deque[tuple[int, int, str] | None] = deque()
+        pending_eof = False
+
+        def _is_valid_real_transcript(text: str, g_id: int) -> bool:
+            c = text.strip()
+            return (
+                bool(c)
+                and active_state.is_generation_current(g_id)
+                and not is_punctuation_only(c)
+                and not is_meaningless_filler(c)
+            )
 
         while not stop_event.is_set():
-            try:
-                item = await asyncio.wait_for(transcript_queue.get(), timeout=0.25)
-            except asyncio.TimeoutError:
-                if (
-                    active_engine.role_adapter is not None
-                    and not active_engine.is_call_closed()
-                    and active_engine.stage_label() != "call_closure"
-                    and silence_timeout_seconds > 0
-                    and not playback_active.is_set()
-                    and active_state.state == ConversationState.LISTENING
-                    and transcript_queue.empty()
-                    and (tracker.now() - tracker.last_activity()) >= silence_timeout_seconds
-                ):
-                    active_lang = active_engine.active_language()
-                    is_en = active_lang == "en-IN"
-                    if silence_prompts_sent == 0:
-                        silence_prompts_sent = 1
-                        prompt_text = (
-                            "Are you still there? Please feel free to respond whenever you're ready."
-                            if is_en
-                            else "क्या आप अभी कॉल पर हैं? कृपया जब आप तैयार हों तो बताएं।"
-                        )
-                        display.print_line(f"\n[SILENCE CHECK] {agent_name}: {prompt_text}")
-                        await _speak_tts_text(
-                            prompt_text,
-                            turn_id=None,
-                            gen_id=active_state.generation_id,
-                            tts=tts,
-                            speaker=speaker,
-                            display=display,
-                            playback_active=playback_active,
-                            post_playback_delay_s=post_playback_delay_s,
-                            agent_name=agent_name,
-                            active_state=active_state,
-                            logger=logger,
-                            language_code=active_lang,
-                            tts_totals=tts_totals_acc,
-                        )
-                        tracker.mark_activity()
-                    else:
-                        silence_prompts_sent += 1
-                        silence_fn = getattr(
-                            active_engine.role_adapter,
-                            "get_silence_closing_message",
-                            None,
-                        )
-                        if callable(silence_fn):
-                            closing_text = silence_fn(is_en=is_en)
-                        elif workflow is not None or isinstance(
-                            active_engine.role_adapter, PostAdmissionContextAdapter
-                        ):
-                            closing_text = (
-                                "It seems I cannot hear you right now. Thank you for your time with College Vidya, have a great day!"
+            if carried_items:
+                item = carried_items.popleft()
+            elif pending_eof:
+                break
+            elif not transcript_queue.empty():
+                item = transcript_queue.get_nowait()
+            else:
+                try:
+                    item = await asyncio.wait_for(transcript_queue.get(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    if (
+                        active_engine.role_adapter is not None
+                        and not active_engine.is_call_closed()
+                        and active_engine.stage_label() != "call_closure"
+                        and silence_timeout_seconds > 0
+                        and not playback_active.is_set()
+                        and active_state.state == ConversationState.LISTENING
+                        and transcript_queue.empty()
+                        and (tracker.now() - tracker.last_activity()) >= silence_timeout_seconds
+                    ):
+                        active_lang = active_engine.active_language()
+                        is_en = active_lang == "en-IN"
+                        if silence_prompts_sent == 0:
+                            silence_prompts_sent = 1
+                            prompt_text = (
+                                "Are you still there? Please feel free to respond whenever you're ready."
                                 if is_en
-                                else "लगता है आपकी आवाज़ नहीं आ रही है। कॉलेज विद्या से बात करने के लिए धन्यवाद, आपका दिन शुभ हो!"
+                                else "क्या आप अभी कॉल पर हैं? कृपया जब आप तैयार हों तो बताएं।"
                             )
+                            display.print_line(f"\n[SILENCE CHECK] {agent_name}: {prompt_text}")
+                            await _speak_tts_text(
+                                prompt_text,
+                                turn_id=None,
+                                gen_id=active_state.generation_id,
+                                tts=tts,
+                                speaker=speaker,
+                                display=display,
+                                playback_active=playback_active,
+                                post_playback_delay_s=post_playback_delay_s,
+                                agent_name=agent_name,
+                                active_state=active_state,
+                                logger=logger,
+                                language_code=active_lang,
+                                tts_totals=tts_totals_acc,
+                            )
+                            tracker.mark_activity()
                         else:
-                            closing_text = (
-                                "It seems I cannot hear you right now. Thank you for your time, have a great day!"
-                                if is_en
-                                else "लगता है आपकी आवाज़ नहीं आ रही है। आपके समय के लिए धन्यवाद, आपका दिन शुभ हो!"
+                            silence_prompts_sent += 1
+                            silence_fn = getattr(
+                                active_engine.role_adapter,
+                                "get_silence_closing_message",
+                                None,
                             )
-                        display.print_line(f"\n[SILENCE CLOSURE] {agent_name}: {closing_text}")
-                        await _speak_tts_text(
-                            closing_text,
-                            turn_id=None,
-                            gen_id=active_state.generation_id,
-                            tts=tts,
-                            speaker=speaker,
-                            display=display,
-                            playback_active=playback_active,
-                            post_playback_delay_s=post_playback_delay_s,
-                            agent_name=agent_name,
-                            active_state=active_state,
-                            logger=logger,
-                            language_code=active_lang,
-                            tts_totals=tts_totals_acc,
-                        )
-                        stop_event.set()
-                        break
-                continue
+                            if callable(silence_fn):
+                                closing_text = silence_fn(is_en=is_en)
+                            elif workflow is not None or isinstance(
+                                active_engine.role_adapter, PostAdmissionContextAdapter
+                            ):
+                                closing_text = (
+                                    "It seems I cannot hear you right now. Thank you for your time with College Vidya, have a great day!"
+                                    if is_en
+                                    else "लगता है आपकी आवाज़ नहीं आ रही है। कॉलेज विद्या से बात करने के लिए धन्यवाद, आपका दिन शुभ हो!"
+                                )
+                            else:
+                                closing_text = (
+                                    "It seems I cannot hear you right now. Thank you for your time, have a great day!"
+                                    if is_en
+                                    else "लगता है आपकी आवाज़ नहीं आ रही है। आपके समय के लिए धन्यवाद, आपका दिन शुभ हो!"
+                                )
+                            display.print_line(f"\n[SILENCE CLOSURE] {agent_name}: {closing_text}")
+                            await _speak_tts_text(
+                                closing_text,
+                                turn_id=None,
+                                gen_id=active_state.generation_id,
+                                tts=tts,
+                                speaker=speaker,
+                                display=display,
+                                playback_active=playback_active,
+                                post_playback_delay_s=post_playback_delay_s,
+                                agent_name=agent_name,
+                                active_state=active_state,
+                                logger=logger,
+                                language_code=active_lang,
+                                tts_totals=tts_totals_acc,
+                            )
+                            stop_event.set()
+                            break
+                    continue
 
             if item is None:
                 break
 
-            turn_id, gen_id, transcript = item
+            batch: list[tuple[int, int, str]] = [item]
+            if effective_coalesce:
+                while carried_items:
+                    nxt = carried_items.popleft()
+                    if nxt is None:
+                        pending_eof = True
+                        break
+                    batch.append(nxt)
+                while not transcript_queue.empty():
+                    try:
+                        nxt = transcript_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if nxt is None:
+                        pending_eof = True
+                        break
+                    batch.append(nxt)
+
             t_worker_dequeue = time.perf_counter()
-            t_stt_final = (
-                turn_stt_timestamps.pop(turn_id, None)
-                if turn_stt_timestamps is not None
-                else None
-            )
-            stt_timing = (
-                turn_stt_timing_meta.pop(turn_id, None)
-                if turn_stt_timing_meta is not None
-                else None
-            )
+            valid_batch: list[tuple[int, int, str]] = []
+            for b_turn_id, b_gen_id, b_text in batch:
+                b_cleaned = b_text.strip()
+                if not b_cleaned:
+                    if turn_stt_timestamps is not None:
+                        turn_stt_timestamps.pop(b_turn_id, None)
+                    if turn_stt_timing_meta is not None:
+                        turn_stt_timing_meta.pop(b_turn_id, None)
+                    if turn_language_meta is not None:
+                        turn_language_meta.pop(b_turn_id, None)
+                    continue
+                if not active_state.is_generation_current(b_gen_id):
+                    logger.info(
+                        "[TURN %03d] Skipping stale turn before Gemini (gen=%d < current=%d).",
+                        b_turn_id,
+                        b_gen_id,
+                        active_state.generation_id,
+                    )
+                    if turn_stt_timestamps is not None:
+                        turn_stt_timestamps.pop(b_turn_id, None)
+                    if turn_stt_timing_meta is not None:
+                        turn_stt_timing_meta.pop(b_turn_id, None)
+                    if turn_language_meta is not None:
+                        turn_language_meta.pop(b_turn_id, None)
+                    continue
+                valid_batch.append((b_turn_id, b_gen_id, b_cleaned))
+
+            if not valid_batch:
+                if pending_eof:
+                    break
+                continue
+
+            # Merge waiting transcripts in FIFO order and consume their metadata cleanly.
+            turn_id, gen_id, _ = valid_batch[-1]
+            cleaned = " ".join(part for _, _, part in valid_batch)
+            if len(valid_batch) > 1:
+                logger.info(
+                    "Merged %d queued student transcripts in order (turns=%s -> turn=%03d): %s",
+                    len(valid_batch),
+                    [t_id for t_id, _, _ in valid_batch],
+                    turn_id,
+                    sanitize_transcript_for_log(
+                        cleaned,
+                        secrets=secrets_to_redact,
+                    ),
+                )
+
+            t_stt_final: float | None = None
+            stt_timing: dict[str, float | None] | None = None
+            det_lang: str | None = None
+            det_conf: float | None = None
+            for b_turn_id, _, _ in valid_batch:
+                ts_val = (
+                    turn_stt_timestamps.pop(b_turn_id, None)
+                    if turn_stt_timestamps is not None
+                    else None
+                )
+                timing_val = (
+                    turn_stt_timing_meta.pop(b_turn_id, None)
+                    if turn_stt_timing_meta is not None
+                    else None
+                )
+                lang_val = (
+                    turn_language_meta.pop(b_turn_id, (None, None))
+                    if turn_language_meta is not None
+                    else (None, None)
+                )
+                if ts_val is not None:
+                    t_stt_final = ts_val
+                if timing_val is not None:
+                    stt_timing = timing_val
+                if lang_val != (None, None):
+                    det_lang, det_conf = lang_val
             if t_stt_final is None:
                 t_stt_final = (
                     stt_timing.get("stt_final_timestamp")
@@ -3254,38 +4280,9 @@ async def _llm_tts_worker(
                 )
             if t_stt_final is None:
                 t_stt_final = time.perf_counter()
-            det_lang, det_conf = (
-                turn_language_meta.pop(turn_id, (None, None))
-                if turn_language_meta is not None
-                else (None, None)
-            )
-            cleaned = transcript.strip()
-            if not cleaned:
-                continue
+
             silence_prompts_sent = 0
             tracker.mark_activity(generation_id=gen_id)
-
-            if not active_state.is_generation_current(gen_id):
-                logger.info(
-                    "[TURN %03d] Skipping stale turn before Gemini (gen=%d < current=%d).",
-                    turn_id,
-                    gen_id,
-                    active_state.generation_id,
-                )
-                continue
-
-            if (
-                not transcript_queue.empty()
-                and last_agent_turn_playback_ts is not None
-                and t_stt_final < last_agent_turn_playback_ts
-                and (t_worker_dequeue - t_stt_final) > 3.0
-            ):
-                logger.info(
-                    "[TURN %03d] Skipping stale pre-response queued transcript (age=%.1fs) superseded by newer speech.",
-                    turn_id,
-                    t_worker_dequeue - t_stt_final,
-                )
-                continue
 
             if active_engine.is_call_closed():
                 logger.info(
@@ -3294,6 +4291,14 @@ async def _llm_tts_worker(
                 )
                 stop_event.set()
                 break
+
+            pre_turn_state_snap = (
+                active_engine.snapshot_turn_state()
+                if callable(getattr(active_engine, "snapshot_turn_state", None))
+                else None
+            )
+            pre_turn_history_snap = _snapshot_llm_history(gemini)
+            pre_identity_redacted = identity_redacted
 
             general_runtime_context = static_general_runtime_context
             prepared = active_engine.prepare_turn(
@@ -3310,40 +4315,42 @@ async def _llm_tts_worker(
                 stop_event.set()
                 break
 
-            _schedule_storage(
-                _safe_storage_add_message(
-                    storage,
-                    session_id=session_id,
-                    turn_number=turn_id,
-                    speaker=Speaker.STUDENT,
-                    message_text=_sanitize_transcript_for_storage(
-                        cleaned, secrets=secrets_to_redact
-                    ),
-                    workflow_stage=prepared.stage_label,
-                    response_source="stt_final",
-                    logger=logger,
+            def _persist_student_turn() -> None:
+                nonlocal identity_redacted
+                _schedule_storage(
+                    _safe_storage_add_message(
+                        storage,
+                        session_id=session_id,
+                        turn_number=turn_id,
+                        speaker=Speaker.STUDENT,
+                        message_text=_sanitize_transcript_for_storage(
+                            cleaned, secrets=secrets_to_redact
+                        ),
+                        workflow_stage=prepared.stage_label,
+                        response_source="stt_final",
+                        logger=logger,
+                        event_sink=event_sink,
+                    )
                 )
-            )
+                if (
+                    storage is not None
+                    and session_id is not None
+                    and active_engine.wrong_person_detected()
+                    and not identity_redacted
+                ):
+                    identity_redacted = True
 
-            if (
-                storage is not None
-                and session_id is not None
-                and active_engine.wrong_person_detected()
-                and not identity_redacted
-            ):
-                identity_redacted = True
+                    async def _redact_identity() -> None:
+                        try:
+                            red_res = await storage.redact_session_identity(session_id)
+                            if not red_res.ok:
+                                logger.warning(
+                                    "SQLite redact_session_identity failed: %s", red_res.error
+                                )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("SQLite redact_session_identity raised: %s", exc)
 
-                async def _redact_identity() -> None:
-                    try:
-                        red_res = await storage.redact_session_identity(session_id)
-                        if not red_res.ok:
-                            logger.warning(
-                                "SQLite redact_session_identity failed: %s", red_res.error
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("SQLite redact_session_identity raised: %s", exc)
-
-                _schedule_storage(_redact_identity())
+                    _schedule_storage(_redact_identity())
 
             used_forced_reply = prepared.forced_reply is not None
             streaming_eligible = (
@@ -3388,41 +4395,128 @@ async def _llm_tts_worker(
             else:
                 display.print_line(f"[TURN {turn_id:03d}] Gemini processing...")
 
+            reply_audio_started = asyncio.Event()
+            supersede_requested = asyncio.Event()
+
+            def _rollback_superseded_turn() -> None:
+                nonlocal identity_redacted
+                active_engine.discard_pending_history()
+                if pre_turn_state_snap is not None and callable(
+                    getattr(active_engine, "restore_turn_state", None)
+                ):
+                    active_engine.restore_turn_state(pre_turn_state_snap)
+                _restore_llm_history(gemini, pre_turn_history_snap)
+                identity_redacted = pre_identity_redacted
+                if active_state.state != ConversationState.LISTENING:
+                    _safe_transition(
+                        active_state,
+                        ConversationState.LISTENING,
+                        reason="superseded pre-audio LLM turn by newer speech",
+                    )
+
+            async def _run_cancellable_pre_audio_coro(coro: Any) -> Any:
+                nonlocal pending_eof
+                pending_task = asyncio.create_task(coro)
+                watch_task: asyncio.Task[None] | None = None
+                if pending_turn_control is not None:
+                    pending_turn_control["task"] = pending_task
+                    pending_turn_control["audio_started"] = reply_audio_started
+                    pending_turn_control["supersede"] = supersede_requested
+                elif effective_coalesce:
+                    async def _watch_queue_for_supersede() -> None:
+                        nonlocal pending_eof
+                        while not reply_audio_started.is_set() and not pending_task.done():
+                            q_item = await transcript_queue.get()
+                            if q_item is None:
+                                pending_eof = True
+                                return
+                            q_tid, q_gen, q_txt = q_item
+                            if not _is_valid_real_transcript(q_txt, q_gen):
+                                continue
+                            carried_items.append((q_tid, q_gen, q_txt.strip()))
+                            if not reply_audio_started.is_set() and not pending_task.done():
+                                supersede_requested.set()
+                                pending_task.cancel()
+                            return
+
+                    watch_task = asyncio.create_task(_watch_queue_for_supersede())
+                try:
+                    return await pending_task
+                finally:
+                    if pending_turn_control is not None:
+                        if pending_turn_control.get("task") is pending_task:
+                            pending_turn_control["task"] = None
+                            pending_turn_control["audio_started"] = None
+                            pending_turn_control["supersede"] = None
+                    if watch_task is not None and not watch_task.done():
+                        watch_task.cancel()
+                        try:
+                            await watch_task
+                        except asyncio.CancelledError:
+                            pass
+
             if streaming_eligible:
                 try:
-                    generated, speak_ok, was_interrupted = await _speak_tts_stream(
-                        active_engine,
-                        prepared,
-                        turn_id=turn_id,
-                        gen_id=gen_id,
-                        tts=tts,
-                        speaker=speaker,
-                        display=display,
-                        playback_active=playback_active,
-                        post_playback_delay_s=post_playback_delay_s,
-                        agent_name=agent_name,
-                        active_state=active_state,
-                        logger=logger,
-                        latency_metrics=turn_metrics,
-                        language_code=prepared.active_language,
-                        barge_in_controller=barge_in_controller,
-                        tts_totals=tts_totals_acc,
-                        backchannel_delay_seconds=backchannel_delay_seconds,
+                    generated, speak_ok, was_interrupted = await _run_cancellable_pre_audio_coro(
+                        _speak_tts_stream(
+                            active_engine,
+                            prepared,
+                            turn_id=turn_id,
+                            gen_id=gen_id,
+                            tts=tts,
+                            speaker=speaker,
+                            display=display,
+                            playback_active=playback_active,
+                            post_playback_delay_s=post_playback_delay_s,
+                            agent_name=agent_name,
+                            active_state=active_state,
+                            logger=logger,
+                            latency_metrics=turn_metrics,
+                            language_code=prepared.active_language,
+                            barge_in_controller=barge_in_controller,
+                            tts_totals=tts_totals_acc,
+                            backchannel_enabled=backchannel_enabled,
+                            backchannel_delay_seconds=backchannel_delay_seconds,
+                            on_reply_audio_start=reply_audio_started.set,
+                        )
                     )
-                except (LLMError, GeminiLLMError) as exc:
+                    if supersede_requested.is_set() and not reply_audio_started.is_set() and not stop_event.is_set():
+                        _rollback_superseded_turn()
+                        carried_items.appendleft((turn_id, gen_id, cleaned))
+                        logger.info(
+                            "[TURN %03d] Cancelled pending streamed LLM request before reply audio started; merging with newer transcript.",
+                            turn_id,
+                        )
+                        continue
+                except asyncio.CancelledError:
+                    if supersede_requested.is_set() and not stop_event.is_set():
+                        _rollback_superseded_turn()
+                        carried_items.appendleft((turn_id, gen_id, cleaned))
+                        logger.info(
+                            "[TURN %03d] Cancelled pending streamed LLM request before reply audio started; merging with newer transcript.",
+                            turn_id,
+                        )
+                        continue
+                    raise
+                except (LLMError, GeminiLLMError, TimeoutError, asyncio.TimeoutError) as exc:
                     if (
-                        getattr(exc, "status_code", None) == 503
-                        or "503" in str(exc)
-                    ) and active_state.is_generation_current(gen_id):
+                        (_is_llm_503_error(exc) or _is_llm_timeout_error(exc))
+                        and active_state.is_generation_current(gen_id)
+                    ):
+                        _persist_student_turn()
                         turn_metrics.streaming_used = False
-                        fb_gate = active_engine.evaluate_output(GEMINI_503_FALLBACK_TEXT)
+                        raw_fb_text = _select_llm_fallback_text(
+                            exc, active_language=prepared.active_language
+                        )
+                        fb_gate = active_engine.evaluate_output(raw_fb_text)
                         fb_reply = fb_gate.text
                         display.print_line(
-                            f"[TURN {turn_id:03d}] Fallback response: {GEMINI_503_FALLBACK_TEXT}"
+                            f"[TURN {turn_id:03d}] Fallback response: {raw_fb_text}"
                         )
                         logger.warning(
-                            "[TURN %03d] Speaking friendly fallback after streamed Gemini 503.",
+                            "[TURN %03d] Speaking friendly fallback after streamed Gemini failure (%s).",
                             turn_id,
+                            "503" if _is_llm_503_error(exc) else "timeout",
                         )
                         speak_ok, was_interrupted = await _speak_tts_text(
                             fb_reply,
@@ -3441,16 +4535,19 @@ async def _llm_tts_worker(
                             tts_totals=tts_totals_acc,
                         )
                         turn_metrics.interrupted = (not speak_ok) or was_interrupted
-                        turn_metrics.llm_provider = "static_503_fallback"
-                        turn_metrics.llm_model = "static_503_fallback"
+                        fb_label = (
+                            "static_503_fallback"
+                            if _is_llm_503_error(exc)
+                            else "static_timeout_fallback"
+                        )
+                        turn_metrics.llm_provider = fb_label
+                        turn_metrics.llm_model = fb_label
                         active_engine.finalize_turn(
                             interrupted=(not speak_ok) or was_interrupted,
                             used_static_503_fallback=True,
                         )
                         active_latency_history.append(turn_metrics)
-                        if call_metrics is not None:
-                            call_metrics.append(turn_metrics)
-                        logger.info("%s", json.dumps(turn_metrics.to_log_dict()))
+                        _emit_turn_latency(turn_metrics)
                         if fb_reply:
                             _schedule_storage(
                                 _safe_storage_add_message(
@@ -3466,10 +4563,12 @@ async def _llm_tts_worker(
                                     interrupted=(not speak_ok) or was_interrupted,
                                     privacy_blocked=fb_gate.blocked,
                                     logger=logger,
+                                    event_sink=event_sink,
                                 )
                             )
                         continue
 
+                    _persist_student_turn()
                     display.print_line(f"[TURN {turn_id:03d}] Gemini failed: {exc}\n")
                     logger.error(
                         "[TURN %03d] Gemini stream error handled without stopping STT: %s",
@@ -3490,6 +4589,7 @@ async def _llm_tts_worker(
                     display.print_line(f"{agent_name} is listening...")
                     continue
 
+                _persist_student_turn()
                 turn_metrics.interrupted = (not speak_ok) or was_interrupted
                 _populate_llm_turn_metrics(
                     turn_metrics,
@@ -3501,9 +4601,7 @@ async def _llm_tts_worker(
                     used_static_503_fallback=False,
                 )
                 active_latency_history.append(turn_metrics)
-                if call_metrics is not None:
-                    call_metrics.append(turn_metrics)
-                logger.info("%s", json.dumps(turn_metrics.to_log_dict()))
+                _emit_turn_latency(turn_metrics)
                 if speak_ok and not was_interrupted:
                     tracker.mark_activity(generation_id=gen_id)
                 if turn_metrics.t_play_start is not None:
@@ -3526,6 +4624,7 @@ async def _llm_tts_worker(
                             interrupted=(not speak_ok) or was_interrupted,
                             privacy_blocked=generated.privacy_blocked,
                             logger=logger,
+                            event_sink=event_sink,
                         )
                     )
 
@@ -3539,18 +4638,116 @@ async def _llm_tts_worker(
 
             try:
                 turn_metrics.t_llm_request = time.perf_counter()
-                generated = await active_engine.generate_and_evaluate(
-                    prepared,
-                    turn_id=turn_id,
-                    generation_id=gen_id,
-                    defer_history_commit=True,
-                )
+                if used_forced_reply:
+                    generated = await active_engine.generate_and_evaluate(
+                        prepared,
+                        turn_id=turn_id,
+                        generation_id=gen_id,
+                        defer_history_commit=True,
+                    )
+                else:
+                    generated = await _run_cancellable_pre_audio_coro(
+                        active_engine.generate_and_evaluate(
+                            prepared,
+                            turn_id=turn_id,
+                            generation_id=gen_id,
+                            defer_history_commit=True,
+                        )
+                    )
+                    if supersede_requested.is_set() and not reply_audio_started.is_set() and not stop_event.is_set():
+                        _rollback_superseded_turn()
+                        carried_items.appendleft((turn_id, gen_id, cleaned))
+                        logger.info(
+                            "[TURN %03d] Cancelled pending LLM request before reply audio started; merging with newer transcript.",
+                            turn_id,
+                        )
+                        continue
                 turn_metrics.t_llm_done = (
                     turn_metrics.t_llm_request
                     if used_forced_reply
                     else time.perf_counter()
                 )
-            except (LLMError, GeminiLLMError) as exc:
+            except asyncio.CancelledError:
+                if supersede_requested.is_set() and not stop_event.is_set():
+                    _rollback_superseded_turn()
+                    carried_items.appendleft((turn_id, gen_id, cleaned))
+                    logger.info(
+                        "[TURN %03d] Cancelled pending LLM request before reply audio started; merging with newer transcript.",
+                        turn_id,
+                    )
+                    continue
+                raise
+            except (LLMError, GeminiLLMError, TimeoutError, asyncio.TimeoutError) as exc:
+                _persist_student_turn()
+                if (
+                    (_is_llm_503_error(exc) or _is_llm_timeout_error(exc))
+                    and active_state.is_generation_current(gen_id)
+                ):
+                    raw_fb_text = _select_llm_fallback_text(
+                        exc, active_language=prepared.active_language
+                    )
+                    fb_gate = active_engine.evaluate_output(raw_fb_text)
+                    fb_reply = fb_gate.text
+                    display.print_line(f"[TURN {turn_id:03d}] Fallback response: {raw_fb_text}")
+                    logger.warning(
+                        "[TURN %03d] Speaking friendly fallback after Gemini failure (%s).",
+                        turn_id,
+                        "503" if _is_llm_503_error(exc) else "timeout",
+                    )
+                    speak_ok, was_interrupted = await _speak_tts_text(
+                        fb_reply,
+                        turn_id=turn_id,
+                        gen_id=gen_id,
+                        tts=tts,
+                        speaker=speaker,
+                        display=display,
+                        playback_active=playback_active,
+                        post_playback_delay_s=post_playback_delay_s,
+                        agent_name=agent_name,
+                        active_state=active_state,
+                        logger=logger,
+                        language_code=prepared.active_language,
+                        latency_metrics=turn_metrics,
+                        tts_totals=tts_totals_acc,
+                    )
+                    turn_interrupted = (not speak_ok) or was_interrupted
+                    _populate_llm_turn_metrics(
+                        turn_metrics,
+                        gemini=gemini,
+                        used_forced_reply=True,
+                    )
+                    fb_label = (
+                        "static_503_fallback"
+                        if _is_llm_503_error(exc)
+                        else "static_timeout_fallback"
+                    )
+                    turn_metrics.llm_provider = fb_label
+                    turn_metrics.llm_model = fb_label
+                    active_engine.finalize_turn(
+                        interrupted=turn_interrupted,
+                        used_static_503_fallback=True,
+                    )
+                    active_latency_history.append(turn_metrics)
+                    _emit_turn_latency(turn_metrics)
+                    if fb_reply:
+                        _schedule_storage(
+                            _safe_storage_add_message(
+                                storage,
+                                session_id=session_id,
+                                turn_number=turn_id,
+                                speaker=Speaker.SARA,
+                                message_text=_sanitize_transcript_for_storage(
+                                    fb_reply, secrets=secrets_to_redact
+                                ),
+                                workflow_stage=active_engine.stage_label(),
+                                response_source="fallback",
+                                interrupted=turn_interrupted,
+                                privacy_blocked=fb_gate.blocked,
+                                logger=logger,
+                                event_sink=event_sink,
+                            )
+                        )
+                    continue
                 display.print_line(f"[TURN {turn_id:03d}] Gemini failed: {exc}\n")
                 logger.error(
                     "[TURN %03d] Gemini error handled without stopping STT: %s",
@@ -3571,6 +4768,7 @@ async def _llm_tts_worker(
                 display.print_line(f"{agent_name} is listening...")
                 continue
 
+            _persist_student_turn()
             if generated is None:
                 logger.info(
                     "[TURN %03d] Discarded stale Gemini response (gen=%d < current=%d).",
@@ -3585,7 +4783,7 @@ async def _llm_tts_worker(
                     f"[TURN {turn_id:03d}] Fallback response: {generated.raw_reply}"
                 )
                 logger.warning(
-                    "[TURN %03d] Speaking friendly fallback after Gemini 503 retries exhausted.",
+                    "[TURN %03d] Speaking friendly fallback after Gemini failure.",
                     turn_id,
                 )
 
@@ -3605,6 +4803,7 @@ async def _llm_tts_worker(
             elif not generated.used_static_503_fallback:
                 display.print_line(f"[TURN {turn_id:03d}] Gemini response: {final_reply}")
 
+            reply_audio_started.set()
             speak_ok, was_interrupted = await _speak_tts_text(
                 final_reply,
                 turn_id=turn_id,
@@ -3640,9 +4839,7 @@ async def _llm_tts_worker(
                 used_static_503_fallback=generated.used_static_503_fallback,
             )
             active_latency_history.append(turn_metrics)
-            if call_metrics is not None:
-                call_metrics.append(turn_metrics)
-            logger.info("%s", json.dumps(turn_metrics.to_log_dict()))
+            _emit_turn_latency(turn_metrics)
             if speak_ok and not was_interrupted:
                 tracker.mark_activity(generation_id=gen_id)
             if turn_metrics.t_play_start is not None:
@@ -3664,6 +4861,7 @@ async def _llm_tts_worker(
                     interrupted=(not speak_ok) or was_interrupted,
                     privacy_blocked=generated.privacy_blocked,
                     logger=logger,
+                    event_sink=event_sink,
                 )
             )
 
@@ -3690,13 +4888,16 @@ async def _llm_tts_worker(
 
 
 async def _monitor_microphone(
-    mic: MicrophoneInput, stop_event: asyncio.Event
+    mic: AudioInputSource, stop_event: asyncio.Event
 ) -> None:
-    """Monitor microphone health and fail fast if the device disconnects."""
+    """Monitor audio input source health and fail fast if the stream disconnects."""
     try:
         while not stop_event.is_set():
             if mic.stream_error:
                 raise MicrophoneError(mic.stream_error)
+            if getattr(mic, "remote_hangup", False):
+                stop_event.set()
+                return
             if not mic.is_active:
                 raise MicrophoneError(
                     f"Microphone '{mic.device_name}' became inactive or disconnected."
@@ -3706,20 +4907,143 @@ async def _monitor_microphone(
         raise
 
 
+def _new_stt_usage_accumulator(settings: Settings) -> dict[str, Any]:
+    stt_id = (getattr(settings, "stt_provider_id", "sarvam") or "sarvam").strip().lower()
+    model = (
+        getattr(settings, "gnani_stt_model", "prisma-v3.0")
+        if stt_id == "gnani"
+        else getattr(settings, "sarvam_stt_model", "saaras:v4")
+    )
+    return {
+        "provider_name": stt_id,
+        "model_name": str(model),
+        "sample_rate": int(getattr(settings, "audio_sample_rate", 16000)),
+        "channels": int(getattr(settings, "audio_channels", 1)),
+        "requests_total": 0,
+        "requests_succeeded": 0,
+        "requests_failed": 0,
+        "chunks_sent": 0,
+        "bytes_sent": 0,
+        "events_received": 0,
+        "final_transcripts": 0,
+        "provider_audio_duration_seconds": None,
+        "provider_total_utterances": None,
+        "provider_request_ids": [],
+    }
+
+
+def _merge_stt_usage(acc: dict[str, Any], metrics: Mapping[str, Any]) -> None:
+    if metrics.get("provider_name"):
+        acc["provider_name"] = str(metrics["provider_name"])
+    if metrics.get("model_name"):
+        acc["model_name"] = str(metrics["model_name"])
+    if isinstance(metrics.get("sample_rate"), int) and metrics["sample_rate"] > 0:
+        acc["sample_rate"] = metrics["sample_rate"]
+    if isinstance(metrics.get("channels"), int) and metrics["channels"] > 0:
+        acc["channels"] = metrics["channels"]
+    for int_key in (
+        "requests_total",
+        "requests_succeeded",
+        "requests_failed",
+        "chunks_sent",
+        "bytes_sent",
+        "events_received",
+        "final_transcripts",
+    ):
+        acc[int_key] = int(acc.get(int_key, 0)) + int(metrics.get(int_key) or 0)
+    dur = metrics.get("provider_audio_duration_seconds")
+    if isinstance(dur, (int, float)):
+        prev = acc.get("provider_audio_duration_seconds")
+        acc["provider_audio_duration_seconds"] = round(float(prev or 0.0) + float(dur), 6)
+    utts = metrics.get("provider_total_utterances")
+    if isinstance(utts, int):
+        prev_u = acc.get("provider_total_utterances")
+        acc["provider_total_utterances"] = int(prev_u or 0) + utts
+    req_ids = metrics.get("provider_request_ids")
+    if isinstance(req_ids, (list, tuple)):
+        seen = set(acc.get("provider_request_ids", []))
+        for rid in req_ids:
+            if isinstance(rid, str) and rid and rid not in seen:
+                acc["provider_request_ids"].append(rid)
+                seen.add(rid)
+
+
+def _finalize_stt_usage_report(
+    acc: Mapping[str, Any],
+    *,
+    session_id: str,
+    call_id: str | None,
+    campaign_id: str | None,
+    provider_profile_id: str | None,
+    timestamp: str,
+) -> dict[str, Any]:
+    bytes_sent = int(acc.get("bytes_sent") or 0)
+    sample_rate = int(acc.get("sample_rate") or 16000)
+    channels = int(acc.get("channels") or 1)
+    submitted_audio_s: float | None = None
+    if bytes_sent > 0 and sample_rate > 0 and channels > 0:
+        submitted_audio_s = round(bytes_sent / float(sample_rate * channels * 2), 6)
+
+    provider_audio_s = acc.get("provider_audio_duration_seconds")
+    if isinstance(provider_audio_s, (int, float)):
+        effective_audio_s: float | None = round(float(provider_audio_s), 6)
+        duration_source = "provider_reported"
+    elif submitted_audio_s is not None:
+        effective_audio_s = submitted_audio_s
+        duration_source = "submitted_pcm"
+    else:
+        effective_audio_s = None
+        duration_source = "unavailable"
+
+    return {
+        "session_id": session_id,
+        "call_id": call_id,
+        "campaign_id": campaign_id,
+        "provider_profile_id": provider_profile_id,
+        "provider_name": str(acc.get("provider_name") or "sarvam"),
+        "model_name": str(acc.get("model_name") or ""),
+        "audio_duration_seconds": effective_audio_s,
+        "audio_duration_available": effective_audio_s is not None,
+        "audio_duration_source": duration_source,
+        "submitted_audio_seconds": submitted_audio_s,
+        "provider_reported_audio_seconds": (
+            round(float(provider_audio_s), 6)
+            if isinstance(provider_audio_s, (int, float))
+            else None
+        ),
+        "provider_reported_utterances": acc.get("provider_total_utterances"),
+        "provider_request_ids": list(acc.get("provider_request_ids") or []),
+        "audio_bytes_sent": bytes_sent,
+        "chunks_sent": int(acc.get("chunks_sent") or 0),
+        "transcription_requests": int(acc.get("requests_total") or 0),
+        "successful_requests": int(acc.get("requests_succeeded") or 0),
+        "failed_requests": int(acc.get("requests_failed") or 0),
+        "events_received": int(acc.get("events_received") or 0),
+        "final_transcripts": int(acc.get("final_transcripts") or 0),
+        "cost_status": "unknown",
+        "estimated_cost_inr": None,
+        "timestamp": timestamp,
+    }
+
+
 async def _run_streaming_session(
     settings: Settings,
-    mic: MicrophoneInput,
+    mic: AudioInputSource,
     logger: logging.Logger,
     stop_event: asyncio.Event,
     display: _TerminalPipelineDisplay | None = None,
     playback_active: asyncio.Event | None = None,
-    speaker: SpeakerPlayer | None = None,
+    speaker: AudioOutputSink | None = None,
     state_manager: ConversationStateManager | None = None,
     stream_ready_event: asyncio.Event | None = None,
     on_speech_activity: Callable[[], None] | None = None,
     barge_in_controller: SentenceAwareBargeInController | None = None,
+    stt_client: Any | None = None,
+    show_terminal_output: bool = True,
+    stt_usage_acc: dict[str, Any] | None = None,
+    resolve_from_main: bool = True,
 ) -> None:
-    """Maintain continuous microphone-to-Sarvam streaming until stop_event is set."""
+    """Maintain continuous audio-source-to-STT streaming until stop_event is set."""
     loop = asyncio.get_running_loop()
     active_display = display or _TerminalPipelineDisplay(settings.agent_name, logger)
     active_playback_event = playback_active or asyncio.Event()
@@ -3730,6 +5054,16 @@ async def _run_streaming_session(
         min_speech_duration_ms=settings.vad_min_speech_duration_ms,
         silence_duration_ms=settings.vad_silence_duration_ms,
         preroll_chunks=settings.vad_preroll_chunks,
+        start_hysteresis_ratio=getattr(settings, "vad_start_hysteresis_ratio", 1.25),
+        borderline_min_consecutive_chunks=getattr(
+            settings, "vad_borderline_min_chunks", 3
+        ),
+        adaptive_noise_multiplier=getattr(
+            settings, "vad_adaptive_noise_multiplier", 1.75
+        ),
+        post_playback_settle_chunks=getattr(
+            settings, "vad_post_playback_settle_chunks", 2
+        ),
     )
     barge_in = BargeInDetector(
         enabled=settings.barge_in_enabled,
@@ -3738,156 +5072,328 @@ async def _run_streaming_session(
         min_consecutive_chunks=settings.barge_in_min_consecutive_chunks,
         preroll_chunks=max(settings.vad_preroll_chunks, settings.barge_in_min_consecutive_chunks + 2),
     )
+    noise_canceller = build_noise_canceller_from_settings(settings)
 
     consecutive_failures = 0
     is_first_connection = True
 
-    while not stop_event.is_set():
-        stt_cls = resolve_main_attr("SarvamSTT", SarvamSTT)
-        stt = stt_cls(settings)
-        tasks: list[asyncio.Task[None]] = []
-        session_start = time.monotonic()
-
-        try:
-            await stt.connect()
-            if is_first_connection:
-                print("[3/4] Connecting to Sarvam.......... SUCCESS", flush=True)
-            else:
-                print("[INFO] Reconnected to Sarvam real-time STT.", flush=True)
-
-            raw_audio_queue = mic.start(loop)
-            stt_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
-                maxsize=max(5, settings.audio_queue_size)
-            )
-            vad.reset()
-            barge_in.reset()
-            _safe_transition(
-                state_manager,
-                ConversationState.LISTENING,
-                reason="stream connected",
-            )
-
-            if is_first_connection:
-                print("[4/4] Starting audio stream......... SUCCESS", flush=True)
-                print()
-                print("-----------------------------------------------")
-                print(f"{settings.agent_name} is listening...")
-                print("-----------------------------------------------")
-                print("Listening... Press Ctrl+C to exit.")
-                print()
-                is_first_connection = False
-            if stream_ready_event is not None:
-                stream_ready_event.set()
-
-            is_manual_endpointing = settings.sarvam_stt_endpointing == "manual"
-            post_speech_tail_chunks = (
-                0
-                if is_manual_endpointing
-                else max(8, int(round(1200.0 / max(20, settings.audio_chunk_duration_ms))))
-            )
-            gate_task = asyncio.create_task(
-                _gate_microphone_audio(
-                    raw_audio_queue,
-                    stt_audio_queue,
-                    active_playback_event,
-                    stop_event,
-                    logger,
-                    vad=vad,
-                    barge_in=barge_in,
-                    speaker=speaker,
-                    state_manager=state_manager,
-                    display=active_display,
-                    on_speech_activity=on_speech_activity,
-                    barge_in_controller=barge_in_controller,
-                    post_speech_tail_chunks=post_speech_tail_chunks,
-                    on_vad_speech_start=(
-                        stt.send_speech_start if is_manual_endpointing else None
-                    ),
-                    on_vad_speech_end=(
-                        stt.send_speech_end if is_manual_endpointing else None
-                    ),
-                ),
-                name="mic-vad-bargein-gate",
-            )
-            sender_task = asyncio.create_task(
-                stt.stream_audio(
-                    stt_audio_queue,
-                    stop_event=stop_event,
-                    on_chunk_sent=active_display.on_audio_chunk_sent,
-                ),
-                name="sarvam-audio-sender",
-            )
-            receiver_task = asyncio.create_task(
-                stt.receive_transcripts(active_display.handle_event),
-                name="sarvam-event-receiver",
-            )
-            monitor_task = asyncio.create_task(
-                _monitor_microphone(mic, stop_event),
-                name="microphone-monitor",
-            )
-            tasks = [gate_task, sender_task, receiver_task, monitor_task]
-
-            done, pending = await asyncio.wait(
-                tasks, return_when=asyncio.FIRST_COMPLETED
-            )
-
-            for pending_task in pending:
-                pending_task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-
-            for finished_task in done:
-                exc = finished_task.exception()
-                if exc is not None:
-                    raise exc
-
-            if stop_event.is_set():
+    try:
+        while not stop_event.is_set():
+            if getattr(mic, "remote_hangup", False) and not getattr(mic, "stream_error", None):
+                stop_event.set()
                 return
-
-            logger.info(
-                "Sarvam stream ended while listening (sent=%d, events=%d); reconnecting.",
-                stt.chunks_sent,
-                stt.events_received,
-            )
-            raise SarvamConnectionError("Sarvam WebSocket closed by server.")
-
-        except (SarvamConnectionError, SarvamRateLimitError) as exc:
-            session_elapsed = time.monotonic() - session_start
-            if session_elapsed >= HEALTHY_SESSION_RESET_SECONDS or stt.events_received > 1:
-                consecutive_failures = 0
-
-            consecutive_failures += 1
-            logger.warning(
-                "Recoverable Sarvam streaming interruption (failure %d/%d, elapsed=%.1fs): %s",
-                consecutive_failures,
-                MAX_CONSECUTIVE_RETRIES,
-                session_elapsed,
-                exc,
-            )
-
-            if stop_event.is_set():
-                return
-            if consecutive_failures >= MAX_CONSECUTIVE_RETRIES:
+            try:
+                stt = (
+                    stt_client
+                    if (stt_client is not None and is_first_connection)
+                    else build_stt_provider(settings, honor_main_overrides=resolve_from_main)
+                )
+            except Exception:
+                if stt_usage_acc is not None:
+                    stt_usage_acc["requests_total"] = int(stt_usage_acc.get("requests_total", 0)) + 1
+                    stt_usage_acc["requests_failed"] = int(stt_usage_acc.get("requests_failed", 0)) + 1
                 raise
+            has_provider_usage = callable(getattr(stt, "get_usage_metrics", None))
+            iter_fallback_usage: dict[str, Any] = {
+                "requests_total": 1,
+                "requests_succeeded": 0,
+                "requests_failed": 0,
+                "chunks_sent": 0,
+                "bytes_sent": 0,
+                "events_received": 0,
+                "final_transcripts": 0,
+                "provider_audio_duration_seconds": None,
+                "provider_total_utterances": None,
+                "provider_request_ids": [],
+            }
+            iter_failed = False
+            stt_label = getattr(settings, "stt_provider", "STT")
+            tasks: list[asyncio.Task[None]] = []
+            session_start = time.monotonic()
 
-            active_display.reset_for_reconnect()
-            backoff_base = resolve_main_attr("INITIAL_BACKOFF_SECONDS", INITIAL_BACKOFF_SECONDS)
-            delay = backoff_base * (2 ** (consecutive_failures - 1))
-            print(
-                f"[WARN] Connection interrupted ({exc}). Reconnecting in {delay:.0f}s...",
-                flush=True,
+            try:
+                await stt.connect()
+                if show_terminal_output:
+                    if is_first_connection:
+                        print(f"[3/4] Connecting to {stt_label}.......... SUCCESS", flush=True)
+                    else:
+                        print(f"[INFO] Reconnected to {stt_label} real-time STT.", flush=True)
+
+                raw_audio_queue = mic.start(loop)
+                stt_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
+                    maxsize=max(5, settings.audio_queue_size)
+                )
+                vad.reset()
+                barge_in.reset()
+                noise_canceller.reset()
+                _safe_transition(
+                    state_manager,
+                    ConversationState.LISTENING,
+                    reason="stream connected",
+                )
+
+                if is_first_connection:
+                    if show_terminal_output:
+                        print("[4/4] Starting audio stream......... SUCCESS", flush=True)
+                        print()
+                        print("-----------------------------------------------")
+                        print(f"{settings.agent_name} is listening...")
+                        print("-----------------------------------------------")
+                        print("Listening... Press Ctrl+C to exit.")
+                        print()
+                    is_first_connection = False
+                if stream_ready_event is not None:
+                    stream_ready_event.set()
+
+                is_manual_endpointing = settings.sarvam_stt_endpointing == "manual"
+                configured_tail_ms = max(0, int(getattr(settings, "stt_post_speech_tail_ms", 850)))
+                post_speech_tail_chunks = (
+                    0
+                    if is_manual_endpointing or configured_tail_ms == 0
+                    else max(1, int(round(configured_tail_ms / max(20, settings.audio_chunk_duration_ms))))
+                )
+                gate_task = asyncio.create_task(
+                    _gate_microphone_audio(
+                        raw_audio_queue,
+                        stt_audio_queue,
+                        active_playback_event,
+                        stop_event,
+                        logger,
+                        vad=vad,
+                        barge_in=barge_in,
+                        speaker=speaker,
+                        state_manager=state_manager,
+                        display=active_display,
+                        on_speech_activity=on_speech_activity,
+                        barge_in_controller=barge_in_controller,
+                        post_speech_tail_chunks=post_speech_tail_chunks,
+                        on_vad_speech_start=(
+                            stt.send_speech_start if is_manual_endpointing else None
+                        ),
+                        on_vad_speech_end=(
+                            stt.send_speech_end if is_manual_endpointing else None
+                        ),
+                        candidate_silence_timeout_ms=int(
+                            getattr(settings, "barge_in_candidate_silence_timeout_ms", 600)
+                        ),
+                        chunk_duration_ms=int(getattr(settings, "audio_chunk_duration_ms", 100)),
+                        noise_canceller=noise_canceller,
+                    ),
+                    name="mic-vad-bargein-gate",
+                )
+                def _on_chunk_sent_tracked(pcm_bytes: bytes, chunks_sent: int) -> None:
+                    iter_fallback_usage["chunks_sent"] += 1
+                    iter_fallback_usage["bytes_sent"] += len(pcm_bytes)
+                    active_display.on_audio_chunk_sent(pcm_bytes, chunks_sent)
+
+                def _on_stt_event_tracked(ev: TranscriptEvent) -> None:
+                    iter_fallback_usage["events_received"] += 1
+                    if ev.kind == "final":
+                        iter_fallback_usage["final_transcripts"] += 1
+                    elif ev.kind == "session_begin" and ev.request_id:
+                        if ev.request_id not in iter_fallback_usage["provider_request_ids"]:
+                            iter_fallback_usage["provider_request_ids"].append(ev.request_id)
+                    elif ev.kind == "session_end":
+                        if ev.request_id and ev.request_id not in iter_fallback_usage["provider_request_ids"]:
+                            iter_fallback_usage["provider_request_ids"].append(ev.request_id)
+                        if isinstance(ev.audio_duration_s, (int, float)):
+                            prev_d = iter_fallback_usage["provider_audio_duration_seconds"]
+                            iter_fallback_usage["provider_audio_duration_seconds"] = round(
+                                float(prev_d or 0.0) + float(ev.audio_duration_s), 6
+                            )
+                        if isinstance(ev.total_utterances, int):
+                            prev_u = iter_fallback_usage["provider_total_utterances"]
+                            iter_fallback_usage["provider_total_utterances"] = (
+                                int(prev_u or 0) + ev.total_utterances
+                            )
+                    active_display.handle_event(ev)
+
+                sender_task = asyncio.create_task(
+                    stt.stream_audio(
+                        stt_audio_queue,
+                        stop_event=stop_event,
+                        on_chunk_sent=_on_chunk_sent_tracked,
+                    ),
+                    name="sarvam-audio-sender",
+                )
+                receiver_task = asyncio.create_task(
+                    stt.receive_transcripts(_on_stt_event_tracked),
+                    name="sarvam-event-receiver",
+                )
+                monitor_task = asyncio.create_task(
+                    _monitor_microphone(mic, stop_event),
+                    name="microphone-monitor",
+                )
+                tasks = [gate_task, sender_task, receiver_task, monitor_task]
+
+                done, pending = await asyncio.wait(
+                    tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+
+                for pending_task in pending:
+                    pending_task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+                for finished_task in done:
+                    exc = finished_task.exception()
+                    if exc is not None:
+                        raise exc
+
+                if getattr(mic, "remote_hangup", False) and not getattr(mic, "stream_error", None):
+                    stop_event.set()
+
+                if stop_event.is_set():
+                    return
+
+                logger.info(
+                    "%s stream ended while listening (sent=%d, events=%d); reconnecting.",
+                    stt_label,
+                    stt.chunks_sent,
+                    stt.events_received,
+                )
+                raise STTConnectionError(f"{stt_label} WebSocket closed by server.")
+
+            except (STTConnectionError, STTRateLimitError) as exc:
+                if stop_event.is_set() or (
+                    getattr(mic, "remote_hangup", False) and not getattr(mic, "stream_error", None)
+                ):
+                    stop_event.set()
+                    return
+                iter_failed = True
+                session_elapsed = time.monotonic() - session_start
+                if session_elapsed >= HEALTHY_SESSION_RESET_SECONDS or stt.events_received > 1:
+                    consecutive_failures = 0
+
+                consecutive_failures += 1
+                logger_secrets = (
+                    settings.collect_secrets()
+                    if hasattr(settings, "collect_secrets")
+                    else tuple(
+                        s
+                        for s in (
+                            getattr(settings, "sarvam_api_key", ""),
+                            getattr(settings, "stt_api_key", ""),
+                            getattr(settings, "gnani_api_key", ""),
+                        )
+                        if isinstance(s, str) and s.strip()
+                    )
+                )
+                safe_stt_exc = sanitize_error_message(str(exc), secrets=logger_secrets)
+                logger.warning(
+                    "Recoverable %s streaming interruption (failure %d/%d, elapsed=%.1fs): %s",
+                    stt_label,
+                    consecutive_failures,
+                    MAX_CONSECUTIVE_RETRIES,
+                    session_elapsed,
+                    safe_stt_exc,
+                )
+
+                if stop_event.is_set():
+                    return
+                if consecutive_failures >= MAX_CONSECUTIVE_RETRIES:
+                    raise
+
+                active_display.reset_for_reconnect()
+                backoff_base = (
+                    resolve_main_attr("INITIAL_BACKOFF_SECONDS", INITIAL_BACKOFF_SECONDS)
+                    if resolve_from_main
+                    else INITIAL_BACKOFF_SECONDS
+                )
+                delay = backoff_base * (2 ** (consecutive_failures - 1))
+                if show_terminal_output:
+                    print(
+                        f"[WARN] Connection interrupted ({safe_stt_exc}). Reconnecting in {delay:.0f}s...",
+                        flush=True,
+                    )
+                mic.close()
+                await stt.close()
+                await asyncio.sleep(delay)
+            except Exception:
+                iter_failed = True
+                raise
+            finally:
+                active_display._clear_meter_line()  # noqa: SLF001
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                mic.close()
+                await stt.close()
+                if stt_usage_acc is not None:
+                    if has_provider_usage:
+                        _merge_stt_usage(stt_usage_acc, stt.get_usage_metrics())
+                    else:
+                        if iter_failed:
+                            iter_fallback_usage["requests_failed"] = 1
+                        else:
+                            iter_fallback_usage["requests_succeeded"] = 1
+                        _merge_stt_usage(stt_usage_acc, iter_fallback_usage)
+    finally:
+        nc_stats = noise_canceller.stats
+        if nc_stats.enabled and nc_stats.chunks_processed > 0:
+            logger.info(
+                "Noise cancellation stats: backend=%s, strength=%s, chunks=%d, mean=%.3f ms, p50=%.3f ms, p95=%.3f ms, max=%.3f ms, clips=%d, errors=%d, fallback=%d",
+                nc_stats.active_backend,
+                nc_stats.strength,
+                nc_stats.chunks_processed,
+                nc_stats.mean_process_ms,
+                nc_stats.p50_process_ms,
+                nc_stats.p95_process_ms,
+                nc_stats.max_process_ms,
+                nc_stats.clipping_events,
+                nc_stats.errors,
+                nc_stats.fallback_passthrough_chunks,
             )
-            mic.close()
-            await stt.close()
-            await asyncio.sleep(delay)
-        finally:
-            active_display._clear_meter_line()  # noqa: SLF001
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            mic.close()
-            await stt.close()
+        noise_canceller.close()
+
+
+class CascadeCallRunner:
+    """Reusable session-scoped Cascade voice runner decoupled from desktop hardware."""
+
+    def __init__(
+        self,
+        context: CallSessionContext,
+        *,
+        audio_in: AudioInputSource,
+        audio_out: AudioOutputSink,
+        event_sink: CallEventSink | None = None,
+        logger: logging.Logger | None = None,
+        llm_router: FallbackLLMRouter | None = None,
+        stt_client: Any | None = None,
+        tts_client: Any | None = None,
+        show_terminal_output: bool = False,
+        resolve_from_main: bool = False,
+    ) -> None:
+        self._context = context
+        self._audio_in = audio_in
+        self._audio_out = audio_out
+        self._event_sink = event_sink
+        self._logger = logger or logging.getLogger("college_vidya_agent")
+        self._llm_router = llm_router
+        self._stt_client = stt_client
+        self._tts_client = tts_client
+        self._show_terminal_output = show_terminal_output
+        self._resolve_from_main = resolve_from_main
+
+    @property
+    def context(self) -> CallSessionContext:
+        return self._context
+
+    async def run(self) -> int:
+        """Run this isolated single-call Cascade session using injected dependencies."""
+        return await _execute_call_session(
+            self._context,
+            audio_in=self._audio_in,
+            audio_out=self._audio_out,
+            event_sink=self._event_sink,
+            logger=self._logger,
+            llm_router=self._llm_router,
+            stt_client=self._stt_client,
+            tts_client=self._tts_client,
+            show_terminal_output=self._show_terminal_output,
+            resolve_from_main=self._resolve_from_main,
+        )
 
 
 async def run_realtime_stt(
@@ -3901,7 +5407,7 @@ async def run_realtime_stt(
     storage: SQLiteCallStorage | None = None,
     llm_router: FallbackLLMRouter | None = None,
 ) -> int:
-    """Initialize microphone, Gemini LLM, Sarvam TTS, and run two-way voice loop."""
+    """Initialize desktop microphone, LLM, TTS, and run two-way voice loop."""
     provided_roles = [
         name
         for name, val in (
@@ -3922,7 +5428,7 @@ async def run_realtime_stt(
         device_index if device_index is not None else settings.audio_device_index
     )
     mic_cls = resolve_main_attr("MicrophoneInput", MicrophoneInput)
-    mic = mic_cls(
+    raw_mic = mic_cls(
         sample_rate=settings.audio_sample_rate,
         channels=settings.audio_channels,
         chunk_duration_ms=settings.audio_chunk_duration_ms,
@@ -3935,7 +5441,7 @@ async def run_realtime_stt(
     print_header_fn = resolve_main_attr("_print_header", _default_print_header)
 
     try:
-        device = mic.resolve_device()
+        device = raw_mic.resolve_device()
     except MicrophoneError as exc:
         _safe_transition(state_manager, ConversationState.ERROR, reason="mic init failed")
         print_header_fn(settings, "Unavailable")
@@ -3948,16 +5454,16 @@ async def run_realtime_stt(
     print_header_fn(
         settings,
         f"[{device.index}] {device.name}",
-        capture_rate=mic.capture_sample_rate,
-        capture_channels=mic.capture_channels,
+        capture_rate=raw_mic.capture_sample_rate,
+        capture_channels=raw_mic.capture_channels,
     )
     print("[1/4] Loading configuration........ SUCCESS")
     print(
         f"[2/4] Initializing microphone...... SUCCESS (Device ID {device.index}: {device.name})"
     )
-    if mic.needs_resampling or mic.capture_channels != settings.audio_channels:
+    if raw_mic.needs_resampling or raw_mic.capture_channels != settings.audio_channels:
         print(
-            f"      (Capturing at {mic.capture_sample_rate} Hz, {mic.capture_channels} ch -> "
+            f"      (Capturing at {raw_mic.capture_sample_rate} Hz, {raw_mic.capture_channels} ch -> "
             f"{settings.audio_sample_rate} Hz, {settings.audio_channels} ch)"
         )
 
@@ -3980,6 +5486,86 @@ async def run_realtime_stt(
                     flush=True,
                 )
 
+    secrets_to_redact = (
+        settings.collect_secrets()
+        if hasattr(settings, "collect_secrets")
+        else tuple(
+            s
+            for s in (
+                getattr(settings, "sarvam_api_key", ""),
+                getattr(settings, "gemini_api_key", ""),
+                getattr(settings, "fallback_llm_api_key", ""),
+            )
+            if isinstance(s, str) and s.strip()
+        )
+    )
+    speaker_cls = resolve_main_attr("SpeakerPlayer", SpeakerPlayer)
+    raw_speaker = speaker_cls()
+    storage_cls = resolve_main_attr("SQLiteCallStorage", SQLiteCallStorage)
+    active_storage = storage or storage_cls(secrets_to_redact=secrets_to_redact)
+    finalize_summary_fn = resolve_main_attr(
+        "_finalize_and_export_post_call_summary",
+        _finalize_and_export_post_call_summary,
+    )
+
+    desktop_audio_in = LocalDesktopAudioInput(raw_mic)
+    desktop_audio_out = LocalDesktopAudioOutput(raw_speaker)
+    effective_student = workflow.student if workflow is not None else student
+    desktop_event_sink = LocalDesktopCallEventSink(
+        storage=active_storage,
+        settings=settings,
+        logger=logger,
+        secrets_to_redact=secrets_to_redact,
+        active_role_adapter=role_adapter or workflow,
+        workflow=workflow,
+        student_obj=effective_student,
+        summary_finalizer=finalize_summary_fn,
+    )
+    context = CallSessionContext(
+        session_id=str(uuid.uuid4()),
+        agent_id=getattr(settings, "agent_id", "general"),
+        settings=settings,
+        role_adapter=role_adapter,
+        student_context=student,
+        runtime_metadata=getattr(settings, "agent_runtime_metadata", None),
+        workflow=workflow,
+        secrets_to_redact=secrets_to_redact,
+    )
+    runner = CascadeCallRunner(
+        context,
+        audio_in=desktop_audio_in,
+        audio_out=desktop_audio_out,
+        event_sink=desktop_event_sink,
+        logger=logger,
+        llm_router=llm_router,
+        show_terminal_output=True,
+        resolve_from_main=True,
+    )
+    return await runner.run()
+
+
+async def _execute_call_session(
+    context: CallSessionContext,
+    *,
+    audio_in: AudioInputSource,
+    audio_out: AudioOutputSink,
+    event_sink: CallEventSink | None,
+    logger: logging.Logger,
+    llm_router: FallbackLLMRouter | None = None,
+    stt_client: Any | None = None,
+    tts_client: Any | None = None,
+    show_terminal_output: bool = False,
+    resolve_from_main: bool = False,
+) -> int:
+    """Execute one isolated call session over abstract `AudioInputSource`/`AudioOutputSink`/`CallEventSink`."""
+    settings = context.settings
+    workflow = context.workflow
+    student = context.student_context
+    role_adapter = context.role_adapter
+    session_id = context.session_id
+    mic = audio_in
+
+    state_manager = ConversationStateManager()
     stop_event = asyncio.Event()
     playback_active = asyncio.Event()
     stream_ready_event = asyncio.Event()
@@ -3989,17 +5575,23 @@ async def run_realtime_stt(
         gemini: Any = llm_router
     else:
         try:
-            loaded_prompt = load_agent_prompt(settings.agent_prompt_path)
-            gemini_cls = resolve_main_attr("GeminiLLM", GeminiLLM)
-            gemini_client = gemini_cls(settings)
-            primary_provider = GeminiProvider(
-                gemini_client,
-                provider_name=settings.primary_llm_provider,
-                model_name=settings.primary_llm_model,
+            if context.prompt_text is not None:
+                loaded_prompt = LoadedPrompt(
+                    text=context.prompt_text,
+                    path=Path(getattr(settings, "agent_prompt_path", "<memory>")),
+                    char_count=len(context.prompt_text),
+                )
+            else:
+                loaded_prompt = load_agent_prompt(settings.agent_prompt_path)
+            primary_provider = build_primary_llm_provider(
+                settings,
+                system_prompt=loaded_prompt.text,
+                honor_main_overrides=resolve_from_main,
             )
             fallback_provider = build_fallback_llm_provider(
                 settings,
                 system_prompt=loaded_prompt.text,
+                honor_main_overrides=resolve_from_main,
             )
             meta_map = (
                 settings.agent_runtime_metadata
@@ -4023,6 +5615,9 @@ async def run_realtime_stt(
                 system_prompt=loaded_prompt.text,
                 max_history_turns=effective_history_turns,
                 primary_timeout_seconds=settings.primary_llm_timeout_seconds,
+                primary_first_token_timeout_seconds=getattr(
+                    settings, "gemini_first_token_timeout_seconds", 6.0
+                ),
                 primary_retry_limit=0,
                 fallback_timeout_seconds=settings.fallback_llm_timeout_seconds,
                 fallback_retry_limit=settings.fallback_llm_retry_limit,
@@ -4036,8 +5631,23 @@ async def run_realtime_stt(
             LLMConfigurationError,
         ) as exc:
             _safe_transition(state_manager, ConversationState.ERROR, reason="LLM init failed")
-            print(f"\nLLM Configuration Error: {exc}")
-            logger.error("LLM initialization failed: %s", exc)
+            safe_exc = sanitize_error_message(
+                str(exc),
+                secrets=settings.collect_secrets()
+                if hasattr(settings, "collect_secrets")
+                else (),
+            )
+            if show_terminal_output:
+                print(f"\nLLM Configuration Error: {safe_exc}")
+            logger.error("LLM initialization failed: %s", safe_exc)
+            try:
+                audio_out.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                mic.close()
+            except Exception:  # noqa: BLE001
+                pass
             return 1
 
     # Bind the LLM history reset callback to the workflow so it can clear
@@ -4045,33 +5655,45 @@ async def run_realtime_stt(
     if workflow is not None and hasattr(workflow, "bind_history_reset"):
         workflow.bind_history_reset(gemini.reset_conversation_history)
 
-    try:
-        tts_cls = resolve_main_attr("SarvamTTS", SarvamTTS)
-        tts = tts_cls(settings)
-    except SarvamTTSAuthenticationError as exc:
-        _safe_transition(state_manager, ConversationState.ERROR, reason="TTS init failed")
-        safe_err = sanitize_error_message(
-            str(exc),
-            secrets=tuple(
-                s
-                for s in (
-                    getattr(settings, "sarvam_api_key", ""),
-                    getattr(settings, "gemini_api_key", ""),
-                    getattr(settings, "fallback_llm_api_key", ""),
-                )
-                if isinstance(s, str) and s.strip()
-            ),
-        )
-        print(f"\nSarvam TTS Authentication Error: {safe_err}")
-        logger.error("Sarvam TTS initialization failed: %s", safe_err)
+    if tts_client is not None:
+        tts = tts_client
+    else:
         try:
-            await gemini.close()
-        except Exception as close_exc:  # noqa: BLE001
-            logger.warning("Gemini close during TTS init failure raised: %s", close_exc)
-        return 1
+            tts = build_tts_provider(settings, honor_main_overrides=resolve_from_main)
+        except (TTSAuthenticationError, ConfigurationError) as exc:
+            _safe_transition(state_manager, ConversationState.ERROR, reason="TTS init failed")
+            safe_err = sanitize_error_message(
+                str(exc),
+                secrets=settings.collect_secrets()
+                if hasattr(settings, "collect_secrets")
+                else tuple(
+                    s
+                    for s in (
+                        getattr(settings, "sarvam_api_key", ""),
+                        getattr(settings, "gemini_api_key", ""),
+                        getattr(settings, "fallback_llm_api_key", ""),
+                    )
+                    if isinstance(s, str) and s.strip()
+                ),
+            )
+            if show_terminal_output:
+                print(f"\nTTS Authentication Error: {safe_err}")
+            logger.error("TTS initialization failed: %s", safe_err)
+            try:
+                audio_out.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                mic.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await gemini.close()
+            except Exception as close_exc:  # noqa: BLE001
+                logger.warning("LLM close during TTS init failure raised: %s", close_exc)
+            return 1
 
-    speaker_cls = resolve_main_attr("SpeakerPlayer", SpeakerPlayer)
-    speaker = speaker_cls()
+    speaker = audio_out
     transcript_queue: asyncio.Queue[tuple[int, int, str] | None] = asyncio.Queue(
         maxsize=20
     )
@@ -4086,6 +5708,12 @@ async def run_realtime_stt(
     call_tts_totals: dict[str, int] = {"tts_chars": 0, "tts_billed_chars": 0}
     call_extra_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
+    pending_turn_control: dict[str, Any] = {
+        "task": None,
+        "audio_started": None,
+        "supersede": None,
+    }
+
     def _enqueue_final_transcript(turn_id: int, text: str) -> None:
         if stop_event.is_set() or conversation_engine.is_call_closed():
             turn_language_meta.pop(turn_id, None)
@@ -4096,9 +5724,10 @@ async def run_realtime_stt(
                 turn_id,
             )
             return
-        # Enqueue every accepted finalized utterance in strict FIFO order without
-        # discarding earlier queued or generating turns; only active playback
-        # barge-in interrupts an ongoing turn.
+        # Enqueue every accepted finalized utterance in strict FIFO order;
+        # waiting transcripts are merged by the worker, and a new real transcript
+        # arriving before reply audio starts supersedes the pending LLM request.
+        cleaned_txt = text.strip()
         gen_id = state_manager.generation_id
         if transcript_queue.full():
             try:
@@ -4115,6 +5744,28 @@ async def run_realtime_stt(
                 pass
         turn_stt_timestamps[turn_id] = time.perf_counter()
         transcript_queue.put_nowait((turn_id, gen_id, text))
+        active_task = pending_turn_control.get("task")
+        audio_started_ev = pending_turn_control.get("audio_started")
+        supersede_ev = pending_turn_control.get("supersede")
+        is_real_speech = (
+            bool(cleaned_txt)
+            and not is_punctuation_only(cleaned_txt)
+            and not is_meaningless_filler(cleaned_txt)
+        )
+        if (
+            is_real_speech
+            and active_task is not None
+            and not active_task.done()
+            and audio_started_ev is not None
+            and not audio_started_ev.is_set()
+        ):
+            if supersede_ev is not None:
+                supersede_ev.set()
+            active_task.cancel()
+            logger.info(
+                "[TURN %03d] New real transcript arrived before reply audio started; cancelling pending LLM request to merge.",
+                turn_id,
+            )
         logger.debug(
             "[TURN %03d] Enqueued final transcript (gen=%d, queue_size=%d).",
             turn_id,
@@ -4122,14 +5773,25 @@ async def run_realtime_stt(
             transcript_queue.qsize(),
         )
 
-    secrets_to_redact = tuple(
-        s
-        for s in (
-            getattr(settings, "sarvam_api_key", ""),
-            getattr(settings, "gemini_api_key", ""),
-            getattr(settings, "fallback_llm_api_key", ""),
+    settings_secrets = (
+        settings.collect_secrets()
+        if hasattr(settings, "collect_secrets")
+        else tuple(
+            s
+            for s in (
+                getattr(settings, "sarvam_api_key", ""),
+                getattr(settings, "gemini_api_key", ""),
+                getattr(settings, "fallback_llm_api_key", ""),
+            )
+            if isinstance(s, str) and s.strip()
         )
-        if isinstance(s, str) and s.strip()
+    )
+    secrets_to_redact = tuple(
+        dict.fromkeys(
+            s
+            for s in (*settings_secrets, *getattr(context, "secrets_to_redact", ()))
+            if isinstance(s, str) and s.strip()
+        )
     )
     runtime_meta_map = (
         settings.agent_runtime_metadata
@@ -4141,7 +5803,13 @@ async def run_realtime_stt(
     )
     rendered_opening: str | None = None
     if isinstance(opening_template, str) and opening_template.strip():
-        greeting_values: dict[str, Any] = dict(runtime_meta_map)
+        require_id = bool(getattr(settings, "agent_require_identity_verification", True))
+        if require_id and getattr(settings, "agent_role_adapter", None) != "pre_counselling":
+            greeting_values: dict[str, Any] = {
+                k: v for k, v in runtime_meta_map.items() if k in ("student_name", "full_name")
+            }
+        else:
+            greeting_values = dict(runtime_meta_map)
         if student is not None:
             greeting_values["student_name"] = student.full_name
             greeting_values["full_name"] = student.full_name
@@ -4206,6 +5874,9 @@ async def run_realtime_stt(
             fallback_opening_greeting=getattr(settings, "agent_fallback_opening_greeting", None),
             agent_name=settings.agent_name,
             mode_label=getattr(settings, "agent_mode_label", None),
+            require_identity_verification=bool(
+                getattr(settings, "agent_require_identity_verification", True)
+            ),
             secrets_to_redact=secrets_to_redact,
             stage_1b_fast_reply=(
                 runtime_meta_map.get("stage_1b_fast_reply")
@@ -4217,8 +5888,19 @@ async def run_realtime_stt(
                 if isinstance(runtime_meta_map.get("stage_2_fast_reply"), str)
                 else None
             ),
+            stage_3_fast_reply=(
+                runtime_meta_map.get("stage_3_fast_reply")
+                if isinstance(runtime_meta_map.get("stage_3_fast_reply"), str)
+                else None
+            ),
         )
         active_role_adapter.bind_history_reset(gemini.reset_conversation_history)
+
+    if event_sink is not None and hasattr(event_sink, "set_runtime_context"):
+        event_sink.set_runtime_context(
+            active_role_adapter=active_role_adapter,
+            student_obj=student,
+        )
 
     conversation_engine = ConversationEngine(
         gemini,
@@ -4227,37 +5909,21 @@ async def run_realtime_stt(
         role_adapter=active_role_adapter,
         is_generation_current=state_manager.is_generation_current,
         static_503_fallback_text=GEMINI_503_FALLBACK_TEXT,
+        static_timeout_fallback_text=GEMINI_TIMEOUT_FALLBACK_TEXT,
     )
-    storage_cls = resolve_main_attr("SQLiteCallStorage", SQLiteCallStorage)
-    active_storage = storage or storage_cls(secrets_to_redact=secrets_to_redact)
-    session_id = str(uuid.uuid4())
+    active_storage = getattr(event_sink, "storage", None)
     call_started_at = utc_now_iso()
     session_started_mono = time.monotonic()
-    storage_ready = False
     is_post_admission_call = (
         (student is not None and use_post_admission_adapter) or workflow is not None
     )
-    try:
-        init_res = await active_storage.initialize()
-        if init_res.ok:
-            start_res = await active_storage.start_session(
-                session_id=session_id,
-                mode=(
-                    CallMode.POST_ADMISSION
-                    if is_post_admission_call
-                    else CallMode.GENERAL
-                ),
-                identity_verified=False,
-                wrong_person_detected=False,
-            )
-            storage_ready = start_res.ok
-            if not start_res.ok:
-                logger.warning("SQLite start_session failed: %s", start_res.error)
-        else:
-            logger.warning("SQLite initialize failed: %s", init_res.error)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("SQLite setup error (continuing without persistence): %s", exc)
-        storage_ready = False
+    if event_sink is not None:
+        await event_sink.on_call_started(
+            session_id=session_id,
+            agent_id=context.agent_id,
+            mode=CallMode.POST_ADMISSION.value if is_post_admission_call else CallMode.GENERAL.value,
+        )
+    storage_ready = bool(getattr(event_sink, "storage_ready", False))
 
     pending_storage_tasks: set[asyncio.Task[None]] = set()
 
@@ -4290,18 +5956,8 @@ async def run_realtime_stt(
             f"({decision.meaningful_word_count} words); listening..."
         )
 
-    barge_in_controller = SentenceAwareBargeInController(
-        on_interrupt=_on_barge_in_interrupt,
-        min_meaningful_words=getattr(settings, "barge_in_min_meaningful_words", 7),
-        allow_short_stop_phrases=getattr(
-            settings, "barge_in_allow_short_stop_phrases", True
-        ),
-        allow_short_questions=getattr(
-            settings, "barge_in_allow_short_questions", True
-        ),
-        stop_phrases=getattr(settings, "barge_in_stop_phrases", None),
-    )
     sensitive_log_values: list[str] = []
+    exempt_echo_values: list[str] = []
     if student is not None:
         for val in (
             getattr(student, "full_name", None),
@@ -4311,6 +5967,14 @@ async def run_realtime_stt(
         ):
             if isinstance(val, str) and val.strip():
                 sensitive_log_values.append(val.strip())
+        for val in (
+            getattr(student, "full_name", None),
+            getattr(student, "full_name_devanagari", None),
+            getattr(student, "program_name", None),
+            getattr(student, "specialization", None),
+        ):
+            if isinstance(val, str) and val.strip():
+                exempt_echo_values.append(val.strip())
         if getattr(student, "mentor", None) is not None:
             for val in (
                 getattr(student.mentor, "name", None),
@@ -4330,6 +5994,27 @@ async def run_realtime_stt(
         val = runtime_meta_map.get(key)
         if isinstance(val, str) and val.strip():
             sensitive_log_values.append(val.strip())
+    for key in ("student_name", "full_name", "course_name", "program_name", "branch", "specialization"):
+        val = runtime_meta_map.get(key)
+        if isinstance(val, str) and val.strip():
+            exempt_echo_values.append(val.strip())
+    safe_log_fn = lambda t: sanitize_transcript_for_log(  # noqa: E731
+        t,
+        secrets=secrets_to_redact,
+        sensitive_values=tuple(dict.fromkeys(sensitive_log_values)),
+    )
+    barge_in_controller = SentenceAwareBargeInController(
+        on_interrupt=_on_barge_in_interrupt,
+        min_meaningful_words=getattr(settings, "barge_in_min_meaningful_words", 7),
+        allow_short_stop_phrases=getattr(
+            settings, "barge_in_allow_short_stop_phrases", True
+        ),
+        allow_short_questions=getattr(
+            settings, "barge_in_allow_short_questions", False
+        ),
+        stop_phrases=getattr(settings, "barge_in_stop_phrases", None),
+        safe_text_fn=safe_log_fn,
+    )
     display = _TerminalPipelineDisplay(
         settings.agent_name,
         logger,
@@ -4342,11 +6027,26 @@ async def run_realtime_stt(
         barge_in_controller=barge_in_controller,
         secrets_to_redact=secrets_to_redact,
         sensitive_values=tuple(dict.fromkeys(sensitive_log_values)),
+        short_reply_end_window_seconds=float(
+            getattr(settings, "barge_in_short_reply_end_window_seconds", 1.5)
+        ),
+        exempt_echo_phrases=tuple(dict.fromkeys(exempt_echo_values)),
+        show_terminal_output=show_terminal_output,
     )
-    worker_fn = resolve_main_attr("_llm_tts_worker", _llm_tts_worker)
+    worker_fn = (
+        resolve_main_attr("_llm_tts_worker", _llm_tts_worker)
+        if resolve_from_main
+        else _llm_tts_worker
+    )
     extra_worker_kwargs: dict[str, Any] = {}
     if settings.agent_runtime_metadata:
         extra_worker_kwargs["runtime_metadata"] = settings.agent_runtime_metadata
+    runtime_bc = runtime_meta_map.get("backchannel_enabled") if isinstance(runtime_meta_map, Mapping) else None
+    effective_backchannel_enabled = (
+        bool(runtime_bc)
+        if isinstance(runtime_bc, bool)
+        else bool(getattr(settings, "streaming_backchannel_enabled", False))
+    )
     try:
         worker_params = inspect.signature(worker_fn).parameters
         has_varkw = any(
@@ -4358,6 +6058,8 @@ async def run_realtime_stt(
             extra_worker_kwargs["call_tts_totals"] = call_tts_totals
         if has_varkw or "call_extra_usage" in worker_params:
             extra_worker_kwargs["call_extra_usage"] = call_extra_usage
+        if has_varkw or "backchannel_enabled" in worker_params:
+            extra_worker_kwargs["backchannel_enabled"] = effective_backchannel_enabled
         if has_varkw or "backchannel_delay_seconds" in worker_params:
             extra_worker_kwargs["backchannel_delay_seconds"] = float(
                 getattr(settings, "streaming_backchannel_delay_seconds", 1.35)
@@ -4367,6 +6069,12 @@ async def run_realtime_stt(
             if effective_silence is None:
                 effective_silence = getattr(settings, "silence_timeout_seconds", 12.0)
             extra_worker_kwargs["silence_timeout_seconds"] = float(effective_silence)
+        if has_varkw or "coalesce_waiting_transcripts" in worker_params:
+            extra_worker_kwargs["coalesce_waiting_transcripts"] = True
+        if has_varkw or "pending_turn_control" in worker_params:
+            extra_worker_kwargs["pending_turn_control"] = pending_turn_control
+        if has_varkw or "event_sink" in worker_params:
+            extra_worker_kwargs["event_sink"] = event_sink
     except (TypeError, ValueError):
         pass
     worker_task = asyncio.create_task(
@@ -4411,29 +6119,14 @@ async def run_realtime_stt(
     async def _run_startup_prewarm() -> None:
         tasks: list[Any] = []
         if callable(prewarm_fn):
-            raw_prewarm: list[str] = [
-                p
-                for p in (
-                    rendered_opening or getattr(settings, "agent_opening_greeting", None),
-                    runtime_meta_map.get("stage_1b_fast_reply"),
-                    "ठीक है।",
-                    "Okay.",
-                    "कोई बात नहीं। असुविधा के लिए क्षमा कीजिए। धन्यवाद।",
-                )
-                if isinstance(p, str) and p.strip()
-            ]
-            s2_raw = runtime_meta_map.get("stage_2_fast_reply")
-            if isinstance(s2_raw, str) and s2_raw.strip():
-                s2_splitter = IncrementalSentenceSplitter(
-                    max_chars=165,
-                    soft_split_min_chars=75,
-                    first_chunk_soft_split_min_chars=24,
-                )
-                s2_chunks = [c.strip() for c in s2_splitter.push(s2_raw) if c.strip()]
-                s2_tail = (s2_splitter.flush() or "").strip()
-                if s2_tail:
-                    s2_chunks.append(s2_tail)
-                raw_prewarm.extend(s2_chunks)
+            raw_prewarm = _build_startup_prewarm_phrases(
+                opening_greeting=(
+                    rendered_opening or getattr(settings, "agent_opening_greeting", None)
+                ),
+                split_opening=(active_role_adapter is None),
+                runtime_metadata=runtime_meta_map,
+                include_backchannel_phrases=effective_backchannel_enabled,
+            )
             if raw_prewarm:
                 tasks.append(prewarm_fn(raw_prewarm))
         if callable(prewarm_ws_fn):
@@ -4446,61 +6139,88 @@ async def run_realtime_stt(
     if callable(prewarm_fn) or callable(prewarm_ws_fn) or callable(gemini_prewarm_fn):
         prewarm_task = asyncio.create_task(_run_startup_prewarm(), name="tts-llm-prewarm")
 
+    stt_usage_acc = _new_stt_usage_accumulator(settings)
     shutdown_reason = "completed"
     session_outcome: SessionOutcome | None = None
     session_error_message: str | None = None
     try:
-        stream_fn = resolve_main_attr("_run_streaming_session", _run_streaming_session)
+        stream_fn = (
+            resolve_main_attr("_run_streaming_session", _run_streaming_session)
+            if resolve_from_main
+            else _run_streaming_session
+        )
+        stream_kwargs: dict[str, Any] = {
+            "display": display,
+            "playback_active": playback_active,
+            "speaker": speaker,
+            "state_manager": state_manager,
+            "stream_ready_event": stream_ready_event,
+            "on_speech_activity": activity_tracker.mark_activity,
+            "barge_in_controller": barge_in_controller,
+        }
+        try:
+            stream_params = inspect.signature(stream_fn).parameters
+            has_stream_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in stream_params.values()
+            )
+            if has_stream_varkw or "stt_client" in stream_params:
+                stream_kwargs["stt_client"] = stt_client
+            if has_stream_varkw or "show_terminal_output" in stream_params:
+                stream_kwargs["show_terminal_output"] = show_terminal_output
+            if has_stream_varkw or "stt_usage_acc" in stream_params:
+                stream_kwargs["stt_usage_acc"] = stt_usage_acc
+            if has_stream_varkw or "resolve_from_main" in stream_params:
+                stream_kwargs["resolve_from_main"] = resolve_from_main
+        except (TypeError, ValueError):
+            pass
         await stream_fn(
             settings,
             mic,
             logger,
             stop_event,
-            display=display,
-            playback_active=playback_active,
-            speaker=speaker,
-            state_manager=state_manager,
-            stream_ready_event=stream_ready_event,
-            on_speech_activity=activity_tracker.mark_activity,
-            barge_in_controller=barge_in_controller,
+            **stream_kwargs,
         )
         return 0
     except (asyncio.CancelledError, KeyboardInterrupt):
         shutdown_reason = "user Ctrl+C interrupt"
         session_outcome = SessionOutcome.INTERRUPTED
         stop_event.set()
-        print("\n-----------------------------------------------")
-        print(f"Stopping {settings.agent_name} gracefully...")
-        print("-----------------------------------------------")
+        if show_terminal_output:
+            print("\n-----------------------------------------------")
+            print(f"Stopping {settings.agent_name} gracefully...")
+            print("-----------------------------------------------")
         return 0
-    except SarvamAuthenticationError as exc:
+    except STTAuthenticationError as exc:
         safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
         shutdown_reason = f"authentication failure: {safe_err}"
         session_outcome = SessionOutcome.ERROR
         session_error_message = safe_err
-        _safe_transition(state_manager, ConversationState.ERROR, reason="Sarvam auth failed")
-        print("[3/4] Connecting to Sarvam.......... FAILED")
-        print(f"\nAuthentication Error: {safe_err}")
-        logger.error("Sarvam authentication failure: %s", safe_err)
+        _safe_transition(state_manager, ConversationState.ERROR, reason="STT auth failed")
+        if show_terminal_output:
+            print(f"[3/4] Connecting to {getattr(settings, 'stt_provider', 'STT')}.......... FAILED")
+            print(f"\nAuthentication Error: {safe_err}")
+        logger.error("STT authentication failure: %s", safe_err)
         return 1
-    except SarvamConfigurationError as exc:
+    except STTConfigurationError as exc:
         safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
         shutdown_reason = f"configuration error: {safe_err}"
         session_outcome = SessionOutcome.ERROR
         session_error_message = safe_err
-        _safe_transition(state_manager, ConversationState.ERROR, reason="Sarvam config error")
-        print("[3/4] Connecting to Sarvam.......... FAILED")
-        print(f"\nConfiguration Error: {safe_err}")
-        logger.error("Sarvam configuration error: %s", safe_err)
+        _safe_transition(state_manager, ConversationState.ERROR, reason="STT config error")
+        if show_terminal_output:
+            print(f"[3/4] Connecting to {getattr(settings, 'stt_provider', 'STT')}.......... FAILED")
+            print(f"\nConfiguration Error: {safe_err}")
+        logger.error("STT configuration error: %s", safe_err)
         return 1
-    except (SarvamConnectionError, SarvamRateLimitError) as exc:
+    except (STTConnectionError, STTRateLimitError) as exc:
         safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
         shutdown_reason = f"connection failure after retries: {safe_err}"
         session_outcome = SessionOutcome.ERROR
         session_error_message = safe_err
-        _safe_transition(state_manager, ConversationState.ERROR, reason="Sarvam disconnected")
-        print(f"\nConnection Error: {safe_err}")
-        logger.error("Sarvam connection failed after retries: %s", safe_err)
+        _safe_transition(state_manager, ConversationState.ERROR, reason="STT disconnected")
+        if show_terminal_output:
+            print(f"\nConnection Error: {safe_err}")
+        logger.error("STT connection failed after retries: %s", safe_err)
         return 1
     except MicrophoneError as exc:
         safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
@@ -4508,8 +6228,21 @@ async def run_realtime_stt(
         session_outcome = SessionOutcome.ERROR
         session_error_message = safe_err
         _safe_transition(state_manager, ConversationState.ERROR, reason="microphone failure")
-        print(f"\nMicrophone Error: {safe_err}")
+        if show_terminal_output:
+            print(f"\nMicrophone Error: {safe_err}")
         logger.error("Microphone error during streaming: %s", safe_err)
+        return 1
+    except NoiseCancellationError as exc:
+        safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
+        shutdown_reason = f"noise cancellation error: {safe_err}"
+        session_outcome = SessionOutcome.ERROR
+        session_error_message = safe_err
+        _safe_transition(
+            state_manager, ConversationState.ERROR, reason="noise cancellation failure"
+        )
+        if show_terminal_output:
+            print(f"\nNoise Cancellation Error: {safe_err}")
+        logger.error("Noise cancellation error during streaming: %s", safe_err)
         return 1
     finally:
         cleanup_errors: list[str] = []
@@ -4627,95 +6360,24 @@ async def run_realtime_stt(
         summary_wrong_person = wf_wrong_person
         summary_outcome_val = final_outcome.value
 
-        sqlite_finalized_ok = False
-        if storage_ready:
-            try:
-                fin_res = await active_storage.finalize_session(
-                    session_id=session_id,
-                    duration_seconds=duration_s,
-                    student_id=wf_student_id,
-                    student_name=wf_student_name,
-                    identity_verified=wf_verified,
-                    wrong_person_detected=wf_wrong_person,
-                    final_stage=wf_final_stage,
-                    session_outcome=final_outcome,
-                    completed_normally=completed_normally,
-                    workflow_progress=wf_progress,
-                    error_message=session_error_message,
-                )
-                if fin_res.ok:
-                    sqlite_finalized_ok = True
-                    logger.info(
-                        "SQLite persistence finalized (session_id=%s, outcome=%s).",
-                        session_id,
-                        summary_outcome_val,
-                    )
-                else:
-                    safe_err = sanitize_error_message(
-                        str(fin_res.error), secrets=secrets_to_redact
-                    )
-                    cleanup_errors.append(f"sqlite_finalize:{safe_err}")
-                    logger.warning("SQLite finalize_session failed: %s", safe_err)
-            except Exception as exc:  # noqa: BLE001
-                safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
-                cleanup_errors.append(f"sqlite_finalize:{safe_err}")
-                logger.warning("SQLite finalize_session raised: %s", safe_err)
-
-        exported_session_ids: set[str] = set()
-        finalize_summary_fn = resolve_main_attr(
-            "_finalize_and_export_post_call_summary",
-            _finalize_and_export_post_call_summary,
-        )
-        export_path = await finalize_summary_fn(
-            session_id=session_id,
-            settings=settings,
-            call_started_at=call_started_at,
-            call_ended_at=call_ended_at,
-            call_status=summary_outcome_val,
-            duration_seconds=duration_s,
-            storage=active_storage,
-            storage_ready=storage_ready,
-            identity_verified=summary_verified,
-            wrong_person_detected=summary_wrong_person,
-            student_obj=summary_student,
-            secrets_to_redact=secrets_to_redact,
-            logger=logger,
-            active_role_adapter=active_role_adapter,
-            workflow=workflow,
-            exported_session_ids=exported_session_ids,
-            final_stage=wf_final_stage,
-            workflow_progress=wf_progress,
-        )
-
-        try:
-            await active_storage.close()
-        except Exception as exc:  # noqa: BLE001
-            safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
-            cleanup_errors.append(f"sqlite_close:{safe_err}")
-            logger.warning("SQLite close raised: %s", safe_err)
-
-        for label, close_call in (("tts", tts.close), ("gemini", gemini.close)):
-            try:
-                await close_call()
-            except Exception as exc:  # noqa: BLE001
-                safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
-                cleanup_errors.append(f"{label}_close:{safe_err}")
-                logger.warning("%s close raised: %s", label.upper(), safe_err)
-
-        try:
-            mic.close()
-        except Exception as exc:  # noqa: BLE001
-            safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
-            cleanup_errors.append(f"mic_close:{safe_err}")
-            logger.warning("Microphone close raised: %s", safe_err)
-
-        _print_latency_summary(latency_history)
+        if show_terminal_output:
+            _print_latency_summary(latency_history)
         metrics_for_call = call_metrics if call_metrics else list(latency_history)
         ttft_vals = sorted(
             m.llm_ttft_ms for m in metrics_for_call if m.llm_ttft_ms is not None
         )
         first_audio_vals = sorted(
             m.first_audio_ms for m in metrics_for_call if m.first_audio_ms is not None
+        )
+        first_audible_vals = sorted(
+            m.first_audible_audio_ms
+            for m in metrics_for_call
+            if m.first_audible_audio_ms is not None
+        )
+        actual_playback_vals = sorted(
+            m.actual_playback_ms
+            for m in metrics_for_call
+            if m.actual_playback_ms is not None
         )
         total_turn_vals = sorted(
             m.total_turn_ms for m in metrics_for_call if m.total_turn_ms is not None
@@ -4746,10 +6408,25 @@ async def run_realtime_stt(
             call_tts_totals.get("tts_billed_chars", 0),
             sum(m.tts_billed_chars for m in metrics_for_call),
         )
+        stt_profile_ids = getattr(context, "provider_profile_ids", {})
+        stt_usage_report = _finalize_stt_usage_report(
+            stt_usage_acc,
+            session_id=session_id,
+            call_id=getattr(context, "call_id", None) or runtime_meta_map.get("call_id"),
+            campaign_id=getattr(context, "campaign_id", None) or runtime_meta_map.get("campaign_id"),
+            provider_profile_id=(
+                stt_profile_ids.get("stt")
+                if isinstance(stt_profile_ids, Mapping)
+                else None
+            ),
+            timestamp=call_ended_at,
+        )
         call_telemetry = {
             "event": "call_telemetry",
             "session_id": session_id,
             "agent_id": getattr(settings, "agent_id", "general"),
+            "campaign_id": stt_usage_report.get("campaign_id"),
+            "call_id": stt_usage_report.get("call_id"),
             "outcome": summary_outcome_val,
             "duration_seconds": round(duration_s, 3),
             "turns": len(metrics_for_call),
@@ -4762,6 +6439,7 @@ async def run_realtime_stt(
             "total_tokens": tot_tokens,
             "tts_chars": tts_chars_total,
             "tts_billed_chars": tts_billed_total,
+            "stt_usage": stt_usage_report,
             "llm_ttft_p50_ms": round(_percentile(ttft_vals, 50.0), 2) if ttft_vals else None,
             "llm_ttft_p95_ms": round(_percentile(ttft_vals, 95.0), 2) if ttft_vals else None,
             "first_audio_p50_ms": (
@@ -4770,6 +6448,18 @@ async def run_realtime_stt(
             "first_audio_p95_ms": (
                 round(_percentile(first_audio_vals, 95.0), 2) if first_audio_vals else None
             ),
+            "first_audible_audio_p50_ms": (
+                round(_percentile(first_audible_vals, 50.0), 2) if first_audible_vals else None
+            ),
+            "first_audible_audio_p95_ms": (
+                round(_percentile(first_audible_vals, 95.0), 2) if first_audible_vals else None
+            ),
+            "actual_playback_p50_ms": (
+                round(_percentile(actual_playback_vals, 50.0), 2) if actual_playback_vals else None
+            ),
+            "actual_playback_p95_ms": (
+                round(_percentile(actual_playback_vals, 95.0), 2) if actual_playback_vals else None
+            ),
             "total_turn_p50_ms": (
                 round(_percentile(total_turn_vals, 50.0), 2) if total_turn_vals else None
             ),
@@ -4777,6 +6467,54 @@ async def run_realtime_stt(
                 round(_percentile(total_turn_vals, 95.0), 2) if total_turn_vals else None
             ),
         }
+
+        export_path: Path | None = None
+        if event_sink is not None:
+            if hasattr(event_sink, "update_call_window"):
+                event_sink.update_call_window(
+                    call_started_at=call_started_at,
+                    call_ended_at=call_ended_at,
+                )
+            try:
+                export_path = await event_sink.on_call_completed(
+                    session_id=session_id,
+                    outcome=summary_outcome_val,
+                    duration_seconds=duration_s,
+                    completed_normally=completed_normally,
+                    student_id=wf_student_id,
+                    student_name=wf_student_name,
+                    identity_verified=wf_verified,
+                    wrong_person_detected=wf_wrong_person,
+                    final_stage=wf_final_stage,
+                    workflow_progress=wf_progress,
+                    error_message=session_error_message,
+                    call_telemetry=call_telemetry,
+                )
+            except Exception as exc:  # noqa: BLE001
+                safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
+                cleanup_errors.append(f"event_sink_complete:{safe_err}")
+                logger.warning("CallEventSink on_call_completed raised: %s", safe_err)
+
+        sqlite_finalized_ok = bool(getattr(event_sink, "sqlite_finalized_ok", False))
+        sink_errors = getattr(event_sink, "cleanup_errors", ())
+        if sink_errors:
+            cleanup_errors.extend(sink_errors)
+
+        for label, close_call in (("tts", tts.close), ("gemini", gemini.close)):
+            try:
+                await close_call()
+            except Exception as exc:  # noqa: BLE001
+                safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
+                cleanup_errors.append(f"{label}_close:{safe_err}")
+                logger.warning("%s close raised: %s", label.upper(), safe_err)
+
+        try:
+            mic.close()
+        except Exception as exc:  # noqa: BLE001
+            safe_err = sanitize_error_message(str(exc), secrets=secrets_to_redact)
+            cleanup_errors.append(f"mic_close:{safe_err}")
+            logger.warning("Microphone close raised: %s", safe_err)
+
         logger.info("%s", json.dumps(call_telemetry))
         logger.info(
             "Call ended (session_id=%s, outcome=%s, sqlite_finalized=%s, summary_exported=%s, cleanup_errors=%d, reason=%s).",

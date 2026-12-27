@@ -1,0 +1,123 @@
+# Production / AWS Demo Docker Compose Stack
+# Usage:
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+# Note: Only Nginx publishes ports 80/443 publicly. PostgreSQL, Redis, and FastAPI stay private.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cv_prod_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-cv_voice_platform}
+    volumes:
+      - cv_prod_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB:-cv_voice_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - cv_private
+
+  redis:
+    image: redis:7-alpine
+    container_name: cv_prod_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+    volumes:
+      - cv_prod_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - cv_private
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cv_prod_migrate
+    profiles: ["migrate"]
+    env_file:
+      - backend/.env.production
+    command: ["alembic", "-c", "/app/backend/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - cv_private
+
+  backend_api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cv_prod_backend_api
+    restart: unless-stopped
+    env_file:
+      - backend/.env.production
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    stop_grace_period: 20s
+    networks:
+      - cv_private
+
+  voice_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cv_prod_voice_worker
+    restart: unless-stopped
+    env_file:
+      - backend/.env.production
+    command: ["python", "-m", "app.workers.runner"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    networks:
+      - cv_private
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: cv_prod_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx.vobiz.prod.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_DIR:-/etc/letsencrypt}:/etc/letsencrypt:ro
+      - ${CERTBOT_WEBROOT:-/var/www/certbot}:/var/www/certbot:ro
+    depends_on:
+      backend_api:
+        condition: service_healthy
+    networks:
+      - cv_private
+
+volumes:
+  cv_prod_pg_data:
+  cv_prod_redis_data:
+
+networks:
+  cv_private:
+    driver: bridge

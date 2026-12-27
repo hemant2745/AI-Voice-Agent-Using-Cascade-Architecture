@@ -421,17 +421,17 @@ def test_cli_banner_and_shutdown_display_selected_agent_identity(
     assert "Agent: Sara" in explicit_sara_out
     assert "Agent Mode: Sara — Post-Admission" in explicit_sara_out
 
-    # 3. Pre-Counselling profile displays Sara with Pre-Counselling mode
+    # 3. Pre-Admission profile displays Sara with Pre-Admission mode
     pre_loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        "agents/pre_admission_profile.json",
         base_settings=base,
         base_dir=BASE_DIR,
     )
     app_main._print_header(pre_loaded.settings, "DummyMic")
     pre_out = capsys.readouterr().out
-    assert "COLLEGE VIDYA - SARA (PRE-COUNSELLING)" in pre_out
+    assert "COLLEGE VIDYA - SARA (PRE-ADMISSION)" in pre_out
     assert "Agent: Sara" in pre_out
-    assert "Agent Mode: Sara — Pre-Counselling" in pre_out
+    assert "Agent Mode: Sara — Pre-Admission" in pre_out
     assert "POST-ADMISSION" not in pre_out
 
     # 4. Temporary third agent profile displays its own identity generically
@@ -470,7 +470,7 @@ def test_cli_banner_and_shutdown_display_selected_agent_identity(
     assert app_main.run(["--agent", "sara_post_admission"]) == 0
     assert "Sara stopped cleanly." in capsys.readouterr().out
 
-    assert app_main.run(["--agent", "sara_pre_counselling"]) == 0
+    assert app_main.run(["--agent", "pre_admission"]) == 0
     assert "Sara stopped cleanly." in capsys.readouterr().out
 
 
@@ -479,7 +479,7 @@ def test_run_realtime_stt_ctrl_c_prints_selected_agent_graceful_shutdown(
 ) -> None:
     base = _base_settings(tmp_path)
     pre_loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        "agents/pre_admission_profile.json",
         base_settings=base,
         base_dir=BASE_DIR,
     )
@@ -534,8 +534,8 @@ def test_run_realtime_stt_ctrl_c_prints_selected_agent_graceful_shutdown(
     )
     assert rc == 0
     out = capsys.readouterr().out
-    assert "COLLEGE VIDYA - SARA (PRE-COUNSELLING)" in out
-    assert "Agent Mode: Sara — Pre-Counselling" in out
+    assert "COLLEGE VIDYA - SARA (PRE-ADMISSION)" in out
+    assert "Agent Mode: Sara — Pre-Admission" in out
     assert "Stopping Sara gracefully..." in out
 
 
@@ -574,13 +574,13 @@ def test_two_mode_sara_cli_selection_aliases_and_student_file_guard(
         assert s.agent_runtime_metadata.get("role") == "post_admission"
         assert isinstance(stu, StudentContext) and stu.student_id == "CV-200"
 
-    # 2. --agent sara_pre_counselling selects Pre-Counselling Sara and rejects --student-file
-    assert app_main.run(["--agent", "sara_pre_counselling"]) == 0
+    # 2. --agent pre_admission selects Pre-Admission Sara and rejects --student-file
+    assert app_main.run(["--agent", "pre_admission"]) == 0
     assert len(seen) == 4
     pre_settings, pre_stu = seen[3]
     assert pre_settings.agent_name == "Sara"
-    assert pre_settings.agent_runtime_metadata.get("role") == "pre_counselling"
+    assert pre_settings.agent_runtime_metadata.get("role") == "pre_admission"
     assert pre_stu is None
 
-    assert app_main.run(["--agent", "sara_pre_counselling", "--student-file", str(student_file)]) == 1
+    assert app_main.run(["--agent", "pre_admission", "--student-file", str(student_file)]) == 1
     assert len(seen) == 4

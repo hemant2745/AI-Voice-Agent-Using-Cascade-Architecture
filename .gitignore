@@ -9,18 +9,51 @@ wheels/
 
 # Virtual environments
 .venv/
+backend/.venv/
+venv/
 
 # Testing caches
 .pytest_cache/
+backend/.pytest_cache/
+coverage/
+.coverage
 
-# Environment variables
+# Frontend dependencies and build artifacts
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+
+# Environment variables and private keys (keep *.example templates tracked)
 .env
+.env.*
+!.env.example
+!.env.production.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+!backend/.env.staging.example
+!backend/.env.production.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+!frontend/.env.production.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+deploy/*.conf
+!deploy/*.conf.example
 
 # Logs and call outputs
 logs/
 call_outputs/
 
 # Local runtime database and generated exports
+*.db
+*.db-*
+*.sqlite*
 storage/*.db*
 exports/
 
@@ -29,3 +62,14 @@ reports/*.json
 reports/*.csv
 reports/*.log
 reports/*.tmp
+
+# Local test agent and credentials
+agents/my_test_agent/
+
+# Local infrastructure verification scripts
+backend/verify_infra.py
+backend/verify_tables.py
+backend/verify_stage5_test_db.py
+
+# Local codebase audit document
+CODEBASE_OVERVIEW.md

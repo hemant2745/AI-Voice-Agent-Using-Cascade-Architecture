@@ -28,6 +28,22 @@ POST_ADMISSION_AGENT_IDS = frozenset({"sara_post_admission", "sara"})
 
 PRE_COUNSELLING_SUMMARY_PROMPT_PATH = Path("prompts/pre_counselling_summary_prompt.txt")
 POST_ADMISSION_SUMMARY_PROMPT_PATH = Path("prompts/post_admission_summary_prompt.txt")
+_DEFAULT_PRE_COUNSELLING_SUMMARY_PROMPT = (
+    "You are generating a concise, factual, structured post-call JSON summary for a "
+    "College Vidya Pre-Counselling voice call handled by Sara.\n\n"
+    "RULES:\n"
+    "1. Return valid JSON ONLY.\n"
+    "2. Use ONLY information explicitly present in the authorized conversation transcript.\n"
+    "3. When identity_verified is false, identity_status MUST remain \"unverified\" unless "
+    "wrong_person applies; never use phrases like \"confirmed his identity\", "
+    "\"confirmed her identity\", \"identity was verified\", \"verified student\", or "
+    "\"successfully verified the caller\" (e.g., use neutral self-identification wording; "
+    "non-identity phrases like \"The caller confirmed interest in MBA.\" are allowed).\n"
+    "4. Required JSON keys: conversation_summary, key_points, follow_up_required, "
+    "follow_up_details, pre_counselling (identity_status, course_discussed, interest_status, "
+    "questions_or_info_requested, assigned_counsellor, preferred_callback_time, "
+    "not_interested_reason, call_outcome)."
+)
 
 VALID_IDENTITY_STATUSES = frozenset({"verified", "wrong_person", "unverified", "unknown"})
 VALID_INTEREST_STATUSES = frozenset({"interested", "not_interested", "unsure", "unknown"})
@@ -1277,10 +1293,20 @@ async def generate_post_call_summary(
             authorized_context=authorized_context if identity_verified else None,
         )
 
+    prompt_instruction_text: str | None = None
     if summary_prompt_path is not None:
         prompt_path = summary_prompt_path
     elif schema == "pre_counselling":
-        prompt_path = PRE_COUNSELLING_SUMMARY_PROMPT_PATH
+        candidate = (
+            PRE_COUNSELLING_SUMMARY_PROMPT_PATH
+            if PRE_COUNSELLING_SUMMARY_PROMPT_PATH.is_absolute()
+            else (base_dir / PRE_COUNSELLING_SUMMARY_PROMPT_PATH).resolve()
+        )
+        if candidate.is_file():
+            prompt_path = PRE_COUNSELLING_SUMMARY_PROMPT_PATH
+        else:
+            prompt_path = None
+            prompt_instruction_text = _DEFAULT_PRE_COUNSELLING_SUMMARY_PROMPT
     elif schema == "post_admission":
         prompt_path = POST_ADMISSION_SUMMARY_PROMPT_PATH
     else:
@@ -1288,7 +1314,9 @@ async def generate_post_call_summary(
             f"Summary prompt path is required for generic summary generation (agent_id={agent_id!r})."
         )
 
-    loaded_prompt = load_agent_prompt(prompt_path, base_dir=base_dir)
+    if prompt_instruction_text is None:
+        assert prompt_path is not None
+        prompt_instruction_text = load_agent_prompt(prompt_path, base_dir=base_dir).text
     request = LLMRequest(
         user_text=_build_summary_prompt_input(
             call_id=call_id,
@@ -1303,7 +1331,7 @@ async def generate_post_call_summary(
             workflow_progress=workflow_progress,
             summary_schema=schema,
         ),
-        system_instruction=loaded_prompt.text,
+        system_instruction=prompt_instruction_text,
         history=(),
     )
 

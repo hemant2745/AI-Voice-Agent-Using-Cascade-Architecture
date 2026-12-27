@@ -28,28 +28,35 @@ from sarvamai.core.api_error import ApiError
 
 from audio.audio_utils import pcm_to_base64, validate_pcm_chunk
 from config.settings import Settings
+from services.provider_errors import (
+    STTAuthenticationError,
+    STTConfigurationError,
+    STTConnectionError,
+    STTError,
+    STTRateLimitError,
+)
 from storage.models import sanitize_transcript_for_log
 
 logger = logging.getLogger("college_vidya_agent.sarvam_stt")
 
 
-class SarvamSTTError(RuntimeError):
+class SarvamSTTError(STTError):
     """Base error for Sarvam real-time STT operations."""
 
 
-class SarvamAuthenticationError(SarvamSTTError):
+class SarvamAuthenticationError(SarvamSTTError, STTAuthenticationError):
     """Raised when Sarvam credentials are missing or rejected."""
 
 
-class SarvamConfigurationError(SarvamSTTError):
+class SarvamConfigurationError(SarvamSTTError, STTConfigurationError):
     """Raised when Sarvam rejects stream configuration parameters."""
 
 
-class SarvamRateLimitError(SarvamSTTError):
+class SarvamRateLimitError(SarvamSTTError, STTRateLimitError):
     """Raised when Sarvam rate limits or quota limits are hit."""
 
 
-class SarvamConnectionError(SarvamSTTError):
+class SarvamConnectionError(SarvamSTTError, STTConnectionError):
     """Raised on recoverable WebSocket/network failures during streaming."""
 
 
@@ -131,6 +138,42 @@ class SarvamSTT:
         self._closing = False
         self._chunks_sent = 0
         self._events_received = 0
+        self._bytes_sent = 0
+        self._requests_total = 0
+        self._requests_succeeded = 0
+        self._requests_failed = 0
+        self._current_request_finalized = True
+        self._final_transcripts = 0
+        self._provider_audio_duration_s: float | None = None
+        self._provider_total_utterances: int | None = None
+        self._provider_request_ids: list[str] = []
+
+    def _finalize_current_request(self, *, success: bool) -> None:
+        if not self._current_request_finalized:
+            self._current_request_finalized = True
+            if success:
+                self._requests_succeeded += 1
+            else:
+                self._requests_failed += 1
+
+    def get_usage_metrics(self) -> dict[str, Any]:
+        """Return per-instance STT usage counters without exposing credentials."""
+        return {
+            "provider_name": "sarvam",
+            "model_name": getattr(self._settings, "sarvam_stt_model", "saaras:v4"),
+            "requests_total": self._requests_total,
+            "requests_succeeded": self._requests_succeeded,
+            "requests_failed": self._requests_failed,
+            "chunks_sent": self._chunks_sent,
+            "bytes_sent": self._bytes_sent,
+            "events_received": self._events_received,
+            "final_transcripts": self._final_transcripts,
+            "provider_audio_duration_seconds": self._provider_audio_duration_s,
+            "provider_total_utterances": self._provider_total_utterances,
+            "provider_request_ids": list(self._provider_request_ids),
+            "sample_rate": int(getattr(self._settings, "audio_sample_rate", 16000)),
+            "channels": int(getattr(self._settings, "audio_channels", 1)),
+        }
 
     @property
     def is_connected(self) -> bool:
@@ -257,7 +300,16 @@ class SarvamSTT:
 
     async def connect(self) -> Any:
         """Open the Sarvam Saaras v4 real-time WebSocket connection."""
-        if not self._settings.sarvam_api_key:
+        resolved_key_fn = getattr(self._settings, "resolved_stt_api_key", None)
+        api_key = (
+            resolved_key_fn()
+            if callable(resolved_key_fn)
+            else getattr(self._settings, "sarvam_api_key", "")
+        )
+        if not api_key:
+            self._requests_total += 1
+            self._requests_failed += 1
+            self._current_request_finalized = True
             raise SarvamAuthenticationError(
                 "Missing SARVAM_API_KEY in .env. Set SARVAM_API_KEY before streaming."
             )
@@ -265,28 +317,51 @@ class SarvamSTT:
         self._closing = False
         self._chunks_sent = 0
         self._events_received = 0
-        self._client = self._client_factory(self._settings.sarvam_api_key)
+        self._requests_total += 1
+        self._current_request_finalized = False
+        self._client = self._client_factory(api_key)
+        connect_kwargs: dict[str, Any] = {
+            "language_code": self._settings.sarvam_stt_language,
+            "model": self._settings.sarvam_stt_model,
+            "stream_type": self._settings.sarvam_stt_stream_type,
+            "mode": self._settings.sarvam_stt_mode,
+            "endpointing": self._settings.sarvam_stt_endpointing,
+            "encoding": "linear16",
+            "sample_rate": str(self._settings.audio_sample_rate),
+        }
+        if self._settings.sarvam_stt_endpointing == "vad":
+            if self._settings.sarvam_stt_threshold is not None:
+                connect_kwargs["threshold"] = str(self._settings.sarvam_stt_threshold)
+            if self._settings.sarvam_stt_silence_duration_ms is not None:
+                connect_kwargs["silence_duration_ms"] = str(
+                    self._settings.sarvam_stt_silence_duration_ms
+                )
+            if self._settings.sarvam_stt_min_speech_duration_ms is not None:
+                connect_kwargs["min_speech_duration_ms"] = str(
+                    self._settings.sarvam_stt_min_speech_duration_ms
+                )
         self._ws_ctx = self._client.speech_to_text_realtime_streaming.connect(
-            language_code=self._settings.sarvam_stt_language,
-            model=self._settings.sarvam_stt_model,
-            stream_type=self._settings.sarvam_stt_stream_type,
-            mode=self._settings.sarvam_stt_mode,
-            endpointing=self._settings.sarvam_stt_endpointing,
-            encoding="linear16",
-            sample_rate=str(self._settings.audio_sample_rate),
+            **connect_kwargs
         )
         try:
             self._socket = await self._ws_ctx.__aenter__()
         except ApiError as exc:
             self._ws_ctx = None
             self._socket = None
+            self._finalize_current_request(success=False)
             raise _classify_api_error(exc) from exc
         except (websockets.exceptions.WebSocketException, OSError, TimeoutError) as exc:
             self._ws_ctx = None
             self._socket = None
+            self._finalize_current_request(success=False)
             raise SarvamConnectionError(
                 f"Failed to connect to Sarvam real-time STT WebSocket: {type(exc).__name__}: {exc}"
             ) from exc
+        except BaseException:
+            self._ws_ctx = None
+            self._socket = None
+            self._finalize_current_request(success=False)
+            raise
 
         logger.info(
             "Connected to Sarvam real-time STT (model=%s, language=%s, mode=%s, stream_type=%s, endpointing=%s, sample_rate=%s)",
@@ -362,6 +437,7 @@ class SarvamSTT:
                 message = self.build_audio_message(chunk)
                 await self._socket.send_realtime_audio_input(message)
                 self._chunks_sent += 1
+                self._bytes_sent += len(chunk)
                 if on_chunk_sent is not None:
                     on_chunk_sent(chunk, self._chunks_sent)
                 if self._chunks_sent == 1 or self._chunks_sent % 50 == 0:
@@ -376,7 +452,9 @@ class SarvamSTT:
             raise
         except (websockets.exceptions.WebSocketException, OSError) as exc:
             if self._closing:
+                self._finalize_current_request(success=True)
                 return
+            self._finalize_current_request(success=False)
             raise SarvamConnectionError(
                 f"Sarvam WebSocket audio send error: {type(exc).__name__}: {exc}"
             ) from exc
@@ -398,6 +476,23 @@ class SarvamSTT:
                     continue
 
                 self._events_received += 1
+                if parsed.kind == "final":
+                    self._final_transcripts += 1
+                elif parsed.kind == "session_begin" and parsed.request_id:
+                    if parsed.request_id not in self._provider_request_ids:
+                        self._provider_request_ids.append(parsed.request_id)
+                elif parsed.kind == "session_end":
+                    if parsed.request_id and parsed.request_id not in self._provider_request_ids:
+                        self._provider_request_ids.append(parsed.request_id)
+                    if isinstance(parsed.audio_duration_s, (int, float)):
+                        self._provider_audio_duration_s = round(
+                            (self._provider_audio_duration_s or 0.0) + float(parsed.audio_duration_s),
+                            6,
+                        )
+                    if isinstance(parsed.total_utterances, int):
+                        self._provider_total_utterances = (
+                            (self._provider_total_utterances or 0) + parsed.total_utterances
+                        )
                 if parsed.kind == "partial":
                     logger.debug(
                         "Incoming Sarvam event: type=%s utterance=%s lang=%s text=%r",
@@ -428,21 +523,26 @@ class SarvamSTT:
                             SarvamRateLimitError,
                         ),
                     ):
+                        self._finalize_current_request(success=False)
                         raise error
         except asyncio.CancelledError:
+            self._finalize_current_request(success=True)
             logger.info(
                 "Sarvam transcript receiver task cancelled (events_received=%d).",
                 self._events_received,
             )
             raise
         except websockets.exceptions.ConnectionClosedOK:
+            self._finalize_current_request(success=True)
             logger.info(
                 "Sarvam WebSocket closed cleanly by server (events_received=%d).",
                 self._events_received,
             )
         except websockets.exceptions.ConnectionClosedError as exc:
             if self._closing:
+                self._finalize_current_request(success=True)
                 return
+            self._finalize_current_request(success=False)
             if exc.code == 4000:
                 raise SarvamConfigurationError(
                     f"Sarvam closed WebSocket due to invalid configuration (code=4000): {exc.reason}"
@@ -452,7 +552,9 @@ class SarvamSTT:
             ) from exc
         except (websockets.exceptions.WebSocketException, OSError, TimeoutError) as exc:
             if self._closing:
+                self._finalize_current_request(success=True)
                 return
+            self._finalize_current_request(success=False)
             raise SarvamConnectionError(
                 f"Sarvam WebSocket receive error: {type(exc).__name__}: {exc}"
             ) from exc
@@ -460,6 +562,7 @@ class SarvamSTT:
     async def close(self) -> None:
         """Gracefully end the Sarvam real-time session and close the WebSocket."""
         self._closing = True
+        self._finalize_current_request(success=True)
         socket = self._socket
         ws_ctx = self._ws_ctx
         self._socket = None
@@ -476,5 +579,17 @@ class SarvamSTT:
                 await ws_ctx.__aexit__(None, None, None)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Error closing Sarvam WebSocket context: %s", exc)
+
+        client = self._client
+        self._client = None
+        if client is not None:
+            client_wrapper = getattr(client, "_client_wrapper", None)
+            httpx_client = getattr(client_wrapper, "httpx_client", None)
+            aclose = getattr(httpx_client, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Error closing Sarvam STT HTTP client: %s", exc)
 
         logger.info("Sarvam real-time STT connection closed.")

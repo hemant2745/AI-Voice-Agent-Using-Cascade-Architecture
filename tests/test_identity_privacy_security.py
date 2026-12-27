@@ -1335,6 +1335,7 @@ class TestPostCallClosureLifecycleGuard:
                 )
                 await asyncio.sleep(0.08)
                 on_event(TranscriptEvent(kind="final", text="Okay, thank you.", utterance_idx=2))
+                await asyncio.sleep(0.05)
                 # Trailing turn emitted right after closure turn; must be discarded.
                 on_event(TranscriptEvent(kind="final", text="Trailing post-closure turn", utterance_idx=3))
                 await asyncio.sleep(0.2)

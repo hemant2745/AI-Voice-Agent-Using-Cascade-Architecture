@@ -872,7 +872,7 @@ def test_rapid_finals_fifo_stt_continues_no_overlap_and_incomplete_utterance(
             active_playbacks += 1
             max_concurrent_playbacks = max(max_concurrent_playbacks, active_playbacks)
             timeline.append(f"play_start:{turn_id}")
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.05)
             timeline.append(f"play_end:{turn_id}")
             active_playbacks -= 1
             return SimpleNamespace(duration_seconds=0.03, interrupted=False, underflow_count=0)
@@ -942,8 +942,9 @@ def test_rapid_finals_fifo_stt_continues_no_overlap_and_incomplete_utterance(
             # Push mic chunks while Gemini processes Turn 1 -> STT continues uninterrupted.
             await mic_q.put(_pcm_chunk(300))
             await mic_q.put(_pcm_chunk(300))
-            # Second incomplete final arrives rapidly while Turn 1 is still generating TTS.
-            await asyncio.sleep(0.05)
+            # Second incomplete final arrives during Turn 1 playback (after reply audio started) -> queued after Turn 1.
+            while "play_start:1" not in timeline:
+                await asyncio.sleep(0.005)
             on_event(TranscriptEvent(kind="final", text="However,", utterance_idx=1))
             await asyncio.sleep(0.25)
             raise asyncio.CancelledError

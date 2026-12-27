@@ -211,10 +211,14 @@ _THIRD_PARTY_RELATION_TOKENS = frozenset(
         "wife",
         "bhai",
         "behen",
+        "bhaiya",
+        "didi",
         "papa",
         "mummy",
         "भाई",
         "बहन",
+        "भैया",
+        "दीदी",
         "पिता",
         "पिताजी",
         "माता",
@@ -228,6 +232,112 @@ _THIRD_PARTY_RELATION_TOKENS = frozenset(
         "बेटी",
     }
 )
+
+_THIRD_PARTY_POSSESSIVES = frozenset(
+    {
+        "his",
+        "her",
+        "their",
+        "my",
+        "iska",
+        "iski",
+        "iske",
+        "uska",
+        "uski",
+        "uske",
+        "unka",
+        "unki",
+        "unke",
+        "mera",
+        "meri",
+        "mere",
+        "inka",
+        "inki",
+        "inke",
+        "उसका",
+        "उसकी",
+        "उसके",
+        "उनका",
+        "उनकी",
+        "उनके",
+        "मेरा",
+        "मेरी",
+        "मेरे",
+        "इसका",
+        "इसकी",
+        "इसके",
+        "का",
+        "की",
+        "के",
+    }
+)
+
+_RELATION_SPEAKER_FOLLOW_TOKENS = frozenset(
+    {"speaking", "bol", "hoon", "hun", "हूँ", "हूं"}
+)
+
+_RELATION_BRIDGE_TOKENS = frozenset(
+    {
+        "a",
+        "the",
+        "his",
+        "her",
+        "their",
+        "my",
+        "uska",
+        "uski",
+        "uske",
+        "unka",
+        "unki",
+        "unke",
+        "उसका",
+        "उसकी",
+        "उसके",
+        "उनका",
+        "उनकी",
+        "उनके",
+    }
+)
+
+
+def has_third_party_relation_claim(text: str) -> bool:
+    """Return True only when a relation noun is part of an explicit third-party speaker claim.
+
+    Prevents ambient background chatter or colloquial Hindi words like bare 'भाई', 'bhai',
+    'दीदी', or 'didi' from triggering false wrong-person call closures, while catching
+    genuine relative claims such as 'I am his brother', 'Brother speaking', or 'मैं उसका भाई बोल रहा हूँ'.
+    """
+    normalized = text.replace("\u2019", "'").strip()
+    if not normalized:
+        return False
+    clauses = [c.strip() for c in re.split(r"[.!?\n।;]+", normalized) if c.strip()]
+    if not clauses:
+        clauses = [normalized]
+    for clause in clauses:
+        clause_tokens = [tok.lower() for tok in _TOKEN_RE.findall(clause)]
+        for idx, tok in enumerate(clause_tokens):
+            if tok not in _THIRD_PARTY_RELATION_TOKENS:
+                continue
+            if idx > 0:
+                prev = clause_tokens[idx - 1]
+                if prev in _THIRD_PARTY_POSSESSIVES or prev.endswith("'s"):
+                    return True
+            if idx + 1 < len(clause_tokens) and clause_tokens[idx + 1] in _RELATION_SPEAKER_FOLLOW_TOKENS:
+                return True
+            # Direct self-intro immediately before relation (with optional bridge/possessive):
+            # e.g. 'main papa', 'i am brother', 'this is his sister', 'मैं उनका भाई'
+            scan_idx = idx - 1
+            if scan_idx >= 0 and clause_tokens[scan_idx] in _RELATION_BRIDGE_TOKENS:
+                scan_idx -= 1
+            if scan_idx >= 0:
+                if clause_tokens[scan_idx] in {"main", "मैं", "i'm"}:
+                    return True
+                if scan_idx >= 1 and (
+                    clause_tokens[scan_idx - 1],
+                    clause_tokens[scan_idx],
+                ) in {("i", "am"), ("this", "is")}:
+                    return True
+    return False
 
 _CONTRADICTION_PHRASES = (
     "i am not",
@@ -548,7 +658,7 @@ def classify_identity_against_names(
             if all_name_tokens and any(_token_matches_any_name_part(t) for t in clause_tokens):
                 return "wrong_person"
 
-    if token_set & _THIRD_PARTY_RELATION_TOKENS:
+    if has_third_party_relation_claim(cleaned):
         return "wrong_person"
 
     if all(tok in _BARE_AMBIGUOUS_TOKENS for tok in tokens):
@@ -578,12 +688,92 @@ def classify_identity_against_names(
         "okay",
         "listening",
         "good",
+        "a",
+        "an",
+        "the",
+        "from",
+        "at",
+        "in",
+        "on",
+        "just",
+        "still",
+        "already",
+        "currently",
+        "presently",
+        "actually",
+        "doing",
+        "working",
+        "studying",
+        "searching",
+        "looking",
+        "completed",
+        "complete",
+        "pass",
+        "passed",
+        "passing",
+        "interested",
+        "curious",
+        "job",
+        "work",
+        "engineer",
+        "diploma",
+        "graduate",
+        "fresher",
+        "branch",
+        "member",
+        "permanent",
+        "busy",
         "मैं",
         "हूँ",
         "हूं",
         "बोल",
         "रहा",
         "रही",
+        "फिलहाल",
+        "filhal",
+        "कर",
+        "करता",
+        "करती",
+        "करके",
+        "काम",
+        "जॉब",
+        "नौकरी",
+        "पढ़ाई",
+        "डिप्लोमा",
+        "पास",
+        "ब्रांच",
+        "में",
+        "से",
+        "भी",
+        "तो",
+        "ही",
+        "बस",
+    }
+    _NON_IDENTITY_TIME_OR_STATUS_HINTS = {
+        "job",
+        "work",
+        "working",
+        "busy",
+        "studying",
+        "searching",
+        "looking",
+        "diploma",
+        "branch",
+        "completed",
+        "complete",
+        "doing",
+        "कर",
+        "काम",
+        "जॉब",
+        "नौकरी",
+        "पढ़ाई",
+        "free",
+        "available",
+        "ready",
+        "interested",
+        "not",
+        "nahi",
+        "नहीं",
     }
 
     # Evaluate each non-negated, non-question clause independently so unrelated
@@ -616,8 +806,12 @@ def classify_identity_against_names(
         )
         if intro_match:
             spoken_name = intro_match.group(1).lower()
+            is_time_adv_with_status = spoken_name in {"अभी", "abhi"} and bool(
+                clause_set & _NON_IDENTITY_TIME_OR_STATUS_HINTS
+            )
             if (
                 spoken_name not in filler_pronouns
+                and not is_time_adv_with_status
                 and all_name_tokens
                 and not _token_matches_any_name_part(spoken_name)
             ):

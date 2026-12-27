@@ -253,13 +253,13 @@ def test_context_file_and_student_file_reject_mismatched_student_and_allow_match
 
 @pytest.mark.parametrize(
     "agent_id",
-    ["sara_post_admission", "sara_pre_counselling", "sara_creator_club"],
+    ["sara_post_admission", "pre_admission", "sara_creator_club"],
 )
 def test_without_context_file_no_sample_names_reach_llm_or_speech(
     tmp_path: Path,
     agent_id: str,
 ) -> None:
-    forbidden_samples = ("Aarav Sharma", "Shubham", "शुभम", "Priya Verma", "MBA")
+    forbidden_samples = ("Aarav Sharma", "Ananya Verma", "Shubham", "शुभम", "Priya Verma", "MBA")
     base = _base_settings(tmp_path)
     discovered = discover_agent_profiles().resolve(agent_id)
     loaded = load_agent_profile(discovered.profile, base_settings=base, base_dir=BASE_DIR)
@@ -355,7 +355,7 @@ def test_raw_template_placeholders_blocked_before_tts(
     bad_llm_reply: str,
 ) -> None:
     base = _base_settings(tmp_path)
-    discovered = discover_agent_profiles().resolve("sara_pre_counselling")
+    discovered = discover_agent_profiles().resolve("pre_admission")
     loaded = load_agent_profile(discovered.profile, base_settings=base, base_dir=BASE_DIR)
 
     provider = _RecordingProvider([bad_llm_reply])

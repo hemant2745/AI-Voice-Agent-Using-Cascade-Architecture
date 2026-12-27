@@ -18,7 +18,7 @@ from engine import (
     generate_post_call_summary,
     resolve_summary_schema,
 )
-from llm import GeminiProvider, LLMRequest
+from llm import GeminiProvider, LLMProvider, LLMRequest, build_summary_llm_provider
 from runtime._compat import resolve_main_attr
 from services.gemini_llm import GeminiLLM
 from storage import DEFAULT_EXPORT_DIR, SessionOutcome, SQLiteCallStorage
@@ -55,17 +55,21 @@ def _resolve_runtime_agent_id(
     return None
 
 
-def _create_isolated_summary_provider(settings: Settings) -> GeminiProvider | None:
-    """Create a dedicated stateless GeminiProvider for post-call summary generation."""
-    if not (settings.gemini_api_key and settings.gemini_api_key.strip()):
-        return None
-    gemini_cls = resolve_main_attr("GeminiLLM", GeminiLLM)
-    summary_client = gemini_cls(settings)
-    return GeminiProvider(
-        summary_client,
-        provider_name=settings.primary_llm_provider,
-        model_name=settings.primary_llm_model,
-    )
+def _create_isolated_summary_provider(settings: Settings) -> LLMProvider | None:
+    """Create a dedicated stateless LLM provider for post-call summary generation."""
+    provider_id = (getattr(settings, "summary_llm_provider", "") or getattr(settings, "primary_llm_provider", "gemini") or "gemini").strip().lower()
+    if provider_id == "gemini" and hasattr(settings, "resolved_summary_llm_config"):
+        _p, _m, key, _u = settings.resolved_summary_llm_config()
+        if not key:
+            return None
+        gemini_cls = resolve_main_attr("GeminiLLM", GeminiLLM)
+        summary_client = gemini_cls(settings)
+        return GeminiProvider(
+            summary_client,
+            provider_name=settings.primary_llm_provider,
+            model_name=settings.primary_llm_model,
+        )
+    return build_summary_llm_provider(settings)
 
 
 async def _finalize_and_export_post_call_summary(

@@ -315,7 +315,14 @@ def test_not_interested_guard_and_per_agent_close_on_policies(tmp_path: Path) ->
     )
     for forbidden in ("btech_interest", "appointment_slot", "appointment_status", "stage_1_opening", "stage_8_closing"):
         assert forbidden not in summary_prompt
-    for required in ("preferred_callback_time", "mentorship_interest", "stage_3_qualification_questions", "3 Flow A qualification questions"):
+    for required in (
+        "preferred_callback_time",
+        "mentorship_interest",
+        "work_experience_years",
+        "planning_for_btech",
+        "stage_3_qualification_questions",
+        "Stage 3 qualification questions",
+    ):
         assert required in summary_prompt
     for flow_b_field in ("available_slots", "slot_1", "slot_2", "appointment_booked"):
         assert flow_b_field not in btech.profile.context_fields

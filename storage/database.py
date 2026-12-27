@@ -75,6 +75,41 @@ CREATE INDEX IF NOT EXISTS idx_call_sessions_outcome
 
 CREATE INDEX IF NOT EXISTS idx_transcript_messages_session_turn
     ON transcript_messages(session_id, turn_number);
+
+CREATE TABLE IF NOT EXISTS usage_records (
+    record_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES call_sessions(session_id) ON DELETE CASCADE,
+    call_id TEXT NULL,
+    campaign_id TEXT NULL,
+    provider_profile_id TEXT NULL,
+    service_type TEXT NOT NULL CHECK (service_type IN ('llm', 'stt', 'tts', 'telephony')),
+    provider_name TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    usage_quantity REAL NULL CHECK (usage_quantity IS NULL OR usage_quantity >= 0),
+    usage_unit TEXT NOT NULL,
+    audio_duration_seconds REAL NULL CHECK (audio_duration_seconds IS NULL OR audio_duration_seconds >= 0),
+    audio_duration_available INTEGER NOT NULL DEFAULT 0 CHECK (audio_duration_available IN (0, 1)),
+    audio_duration_source TEXT NOT NULL DEFAULT 'unavailable',
+    transcription_requests INTEGER NOT NULL DEFAULT 0,
+    successful_requests INTEGER NOT NULL DEFAULT 0,
+    failed_requests INTEGER NOT NULL DEFAULT 0,
+    audio_bytes_sent INTEGER NOT NULL DEFAULT 0,
+    chunks_sent INTEGER NOT NULL DEFAULT 0,
+    provider_reported_utterances INTEGER NULL,
+    cost_status TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (cost_status IN ('known_zero', 'calculated', 'unknown')),
+    estimated_cost_inr REAL NULL CHECK (estimated_cost_inr IS NULL OR estimated_cost_inr >= 0),
+    metadata_json TEXT NULL,
+    usage_timestamp TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(session_id, service_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_records_session_service
+    ON usage_records(session_id, service_type);
+
+CREATE INDEX IF NOT EXISTS idx_usage_records_campaign
+    ON usage_records(campaign_id);
 """
 
 
@@ -146,6 +181,7 @@ class SQLiteCallStorage:
                 conn.execute("PRAGMA synchronous = NORMAL;")
                 conn.execute("PRAGMA foreign_keys = ON;")
                 conn.executescript(_SCHEMA_SQL)
+                _ensure_usage_records_cost_schema(conn)
                 conn.commit()
                 self._conn = conn
                 return StorageResult(ok=True)
@@ -488,6 +524,148 @@ class SQLiteCallStorage:
             )
 
         return await self._enqueue_write(_op)
+
+    async def record_stt_usage(
+        self,
+        *,
+        session_id: str,
+        stt_usage: dict[str, Any],
+        call_id: str | None = None,
+        campaign_id: str | None = None,
+        provider_profile_id: str | None = None,
+    ) -> StorageResult:
+        """Persist STT usage idempotently per `(session_id, 'stt')` without inventing rates."""
+        import json as _json
+
+        rec_id = str(uuid.uuid4())
+        now_ts = utc_now_iso()
+        usage_ts = str(stt_usage.get("timestamp") or now_ts)
+        provider_name = str(stt_usage.get("provider_name") or "unknown")
+        model_name = str(stt_usage.get("model_name") or "")
+        raw_duration = stt_usage.get("audio_duration_seconds")
+        duration_available = bool(
+            stt_usage.get("audio_duration_available")
+            and isinstance(raw_duration, (int, float))
+        )
+        effective_duration = round(float(raw_duration), 6) if duration_available else None
+        usage_quantity = effective_duration if effective_duration is not None else None
+        usage_unit = "seconds" if effective_duration is not None else "unavailable"
+        duration_source = str(
+            stt_usage.get("audio_duration_source")
+            or ("provider_reported" if effective_duration is not None else "unavailable")
+        )
+        if not duration_available:
+            duration_source = "unavailable"
+
+        safe_meta = _json.dumps(
+            {
+                "submitted_audio_seconds": stt_usage.get("submitted_audio_seconds"),
+                "provider_reported_audio_seconds": stt_usage.get(
+                    "provider_reported_audio_seconds"
+                ),
+                "provider_request_ids": list(stt_usage.get("provider_request_ids") or []),
+                "events_received": int(stt_usage.get("events_received") or 0),
+                "final_transcripts": int(stt_usage.get("final_transcripts") or 0),
+            },
+            ensure_ascii=False,
+        )
+        if self._secrets_to_redact:
+            safe_meta = sanitize_text_for_storage(
+                safe_meta, secrets=self._secrets_to_redact
+            )
+
+        resolved_call_id = call_id or stt_usage.get("call_id")
+        resolved_campaign_id = campaign_id or stt_usage.get("campaign_id")
+        resolved_profile_id = provider_profile_id or stt_usage.get("provider_profile_id")
+        cost_status, resolved_cost = _resolve_sqlite_usage_cost(
+            stt_usage,
+            duration_available=duration_available,
+            effective_duration=effective_duration,
+        )
+
+        def _op(conn: sqlite3.Connection) -> StorageResult:
+            cur = conn.execute(
+                """
+                INSERT INTO usage_records (
+                    record_id, session_id, call_id, campaign_id, provider_profile_id,
+                    service_type, provider_name, model_name,
+                    usage_quantity, usage_unit,
+                    audio_duration_seconds, audio_duration_available, audio_duration_source,
+                    transcription_requests, successful_requests, failed_requests,
+                    audio_bytes_sent, chunks_sent, provider_reported_utterances,
+                    cost_status, estimated_cost_inr, metadata_json, usage_timestamp, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'stt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, service_type) DO NOTHING
+                """,
+                (
+                    rec_id,
+                    session_id,
+                    resolved_call_id,
+                    resolved_campaign_id,
+                    resolved_profile_id,
+                    provider_name,
+                    model_name,
+                    usage_quantity,
+                    usage_unit,
+                    effective_duration,
+                    1 if duration_available else 0,
+                    duration_source,
+                    int(stt_usage.get("transcription_requests") or 0),
+                    int(stt_usage.get("successful_requests") or 0),
+                    int(stt_usage.get("failed_requests") or 0),
+                    int(stt_usage.get("audio_bytes_sent") or 0),
+                    int(stt_usage.get("chunks_sent") or 0),
+                    stt_usage.get("provider_reported_utterances"),
+                    cost_status,
+                    resolved_cost,
+                    safe_meta,
+                    usage_ts,
+                    now_ts,
+                ),
+            )
+            return StorageResult(
+                ok=True,
+                session_id=session_id,
+                deduplicated=cur.rowcount == 0,
+                affected_rows=cur.rowcount,
+            )
+
+        return await self._enqueue_write(_op)
+
+    async def get_usage_records(
+        self,
+        *,
+        session_id: str | None = None,
+        service_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return stored usage records filtered optionally by `session_id` and `service_type`."""
+        if not self._initialized or self._closed:
+            return []
+
+        def _read() -> list[dict[str, Any]]:
+            if self._conn is None:
+                return []
+            clauses: list[str] = []
+            params: list[Any] = []
+            if session_id is not None:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            if service_type is not None:
+                clauses.append("service_type = ?")
+                params.append(service_type)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            try:
+                rows = self._conn.execute(
+                    f"SELECT * FROM usage_records {where} ORDER BY created_at ASC, rowid ASC",
+                    tuple(params),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except sqlite3.Error as exc:
+                logger.error("SQLite get_usage_records error: %s", exc)
+                return []
+
+        res = await self._run_on_db_thread(_read)
+        return res if isinstance(res, list) else []
 
     async def get_session(self, session_id: str) -> CallSessionRecord | None:
         """Fetch a single session record by `session_id`, returning None on missing or error."""
@@ -875,3 +1053,143 @@ def _row_to_message(row: sqlite3.Row) -> TranscriptMessageRecord:
         privacy_blocked=bool(row["privacy_blocked"]),
         created_at=str(row["created_at"]),
     )
+
+
+def _resolve_sqlite_usage_cost(
+    stt_usage: dict[str, Any],
+    *,
+    duration_available: bool,
+    effective_duration: float | None,
+) -> tuple[str, float | None]:
+    """Determine `(cost_status, estimated_cost_inr)` consistently with backend semantics."""
+    raw_status = str(stt_usage.get("cost_status") or "").strip().lower()
+    raw_cost = stt_usage.get("estimated_cost_inr")
+    verified_zero = bool(stt_usage.get("verified_zero_cost", False))
+
+    if raw_status == "known_zero" or verified_zero:
+        return "known_zero", 0.0
+
+    if raw_status == "unknown":
+        return "unknown", None
+
+    if (
+        raw_cost is not None
+        and not isinstance(raw_cost, bool)
+        and isinstance(raw_cost, (int, float))
+        and (raw_status == "calculated" or raw_status == "")
+    ):
+        val = round(float(raw_cost), 4)
+        if val >= 0.0 and (raw_status == "calculated" or val > 0.0):
+            return "calculated", val
+
+    if duration_available and effective_duration is not None and effective_duration >= 0.0:
+        rate_per_sec = stt_usage.get("rate_per_second_inr")
+        rate_per_min = stt_usage.get("rate_per_minute_inr")
+        if (
+            rate_per_sec is not None
+            and not isinstance(rate_per_sec, bool)
+            and isinstance(rate_per_sec, (int, float))
+            and float(rate_per_sec) >= 0.0
+        ):
+            calc = round(float(effective_duration) * float(rate_per_sec), 4)
+            return ("known_zero", 0.0) if calc == 0.0 else ("calculated", calc)
+        if (
+            rate_per_min is not None
+            and not isinstance(rate_per_min, bool)
+            and isinstance(rate_per_min, (int, float))
+            and float(rate_per_min) >= 0.0
+        ):
+            calc = round((float(effective_duration) / 60.0) * float(rate_per_min), 4)
+            return ("known_zero", 0.0) if calc == 0.0 else ("calculated", calc)
+
+    return "unknown", None
+
+
+def _ensure_usage_records_cost_schema(conn: sqlite3.Connection) -> None:
+    """Upgrade pre-4B.1 SQLite `usage_records` tables safely without losing existing rows."""
+    cols = {
+        str(row["name"]): dict(row)
+        for row in conn.execute("PRAGMA table_info(usage_records)").fetchall()
+    }
+    if not cols:
+        return
+    has_cost_status = "cost_status" in cols
+    cost_col = cols.get("estimated_cost_inr")
+    cost_is_nullable = bool(cost_col is not None and int(cost_col.get("notnull", 1)) == 0)
+    if has_cost_status and cost_is_nullable:
+        return
+
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute("ALTER TABLE usage_records RENAME TO _usage_records_legacy;")
+        conn.execute(
+            """
+            CREATE TABLE usage_records (
+                record_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES call_sessions(session_id) ON DELETE CASCADE,
+                call_id TEXT NULL,
+                campaign_id TEXT NULL,
+                provider_profile_id TEXT NULL,
+                service_type TEXT NOT NULL CHECK (service_type IN ('llm', 'stt', 'tts', 'telephony')),
+                provider_name TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                usage_quantity REAL NULL CHECK (usage_quantity IS NULL OR usage_quantity >= 0),
+                usage_unit TEXT NOT NULL,
+                audio_duration_seconds REAL NULL CHECK (audio_duration_seconds IS NULL OR audio_duration_seconds >= 0),
+                audio_duration_available INTEGER NOT NULL DEFAULT 0 CHECK (audio_duration_available IN (0, 1)),
+                audio_duration_source TEXT NOT NULL DEFAULT 'unavailable',
+                transcription_requests INTEGER NOT NULL DEFAULT 0,
+                successful_requests INTEGER NOT NULL DEFAULT 0,
+                failed_requests INTEGER NOT NULL DEFAULT 0,
+                audio_bytes_sent INTEGER NOT NULL DEFAULT 0,
+                chunks_sent INTEGER NOT NULL DEFAULT 0,
+                provider_reported_utterances INTEGER NULL,
+                cost_status TEXT NOT NULL DEFAULT 'unknown'
+                    CHECK (cost_status IN ('known_zero', 'calculated', 'unknown')),
+                estimated_cost_inr REAL NULL CHECK (estimated_cost_inr IS NULL OR estimated_cost_inr >= 0),
+                metadata_json TEXT NULL,
+                usage_timestamp TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(session_id, service_type)
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO usage_records (
+                record_id, session_id, call_id, campaign_id, provider_profile_id,
+                service_type, provider_name, model_name,
+                usage_quantity, usage_unit,
+                audio_duration_seconds, audio_duration_available, audio_duration_source,
+                transcription_requests, successful_requests, failed_requests,
+                audio_bytes_sent, chunks_sent, provider_reported_utterances,
+                cost_status, estimated_cost_inr, metadata_json, usage_timestamp, created_at
+            )
+            SELECT
+                record_id, session_id, call_id, campaign_id, provider_profile_id,
+                service_type, provider_name, model_name,
+                usage_quantity, usage_unit,
+                audio_duration_seconds, audio_duration_available, audio_duration_source,
+                transcription_requests, successful_requests, failed_requests,
+                audio_bytes_sent, chunks_sent, provider_reported_utterances,
+                CASE
+                    WHEN estimated_cost_inr IS NOT NULL AND estimated_cost_inr > 0 THEN 'calculated'
+                    ELSE 'unknown'
+                END,
+                CASE
+                    WHEN estimated_cost_inr IS NOT NULL AND estimated_cost_inr > 0 THEN estimated_cost_inr
+                    ELSE NULL
+                END,
+                metadata_json, usage_timestamp, created_at
+            FROM _usage_records_legacy;
+            """
+        )
+        conn.execute("DROP TABLE _usage_records_legacy;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_records_session_service ON usage_records(session_id, service_type);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_records_campaign ON usage_records(campaign_id);"
+        )
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")

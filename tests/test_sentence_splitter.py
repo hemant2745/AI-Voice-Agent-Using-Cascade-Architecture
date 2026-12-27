@@ -183,3 +183,52 @@ def test_unclosed_metadata_held_back_during_push_and_reset() -> None:
     # reset() clears buffer cleanly
     splitter.reset()
     assert splitter.flush() is None
+
+
+def test_immediate_emission_for_danda_question_exclamation_without_trailing_space() -> None:
+    """Chunks ending in '।', '॥', '?', or '!' emit immediately when min guards pass."""
+    for sentence in (
+        "क्या आपने अपना diploma complete कर लिया है।",
+        "आपका प्रवेश अब पूरी तरह से सत्यापित हो गया है॥",
+        "क्या आप ये free mentorship session लेना चाहेंगे?",
+        "Your post admission verification is complete!",
+    ):
+        splitter = IncrementalSentenceSplitter()
+        emitted = splitter.push(sentence)
+        assert emitted == [sentence]
+        assert splitter.flush() is None
+
+
+def test_closing_quotes_emit_immediately_and_incomplete_quotes_stay_buffered() -> None:
+    """Terminator followed by closing quote emits immediately; open quotes wait until closed."""
+    splitter = IncrementalSentenceSplitter()
+    assert splitter.push('उसने पूछा, "क्या आप अभी जॉब करते हैं?"') == [
+        'उसने पूछा, "क्या आप अभी जॉब करते हैं?"'
+    ]
+    assert splitter.flush() is None
+
+    splitter.reset()
+    assert splitter.push('उन्होंने कहा, "आज कॉल आ सकती है।') == []
+    assert splitter.push(' कृपया तैयार रहें।"') == [
+        'उन्होंने कहा, "आज कॉल आ सकती है। कृपया तैयार रहें।"'
+    ]
+    assert splitter.flush() is None
+
+    # Apostrophes inside words do not trap quotes open.
+    splitter.reset()
+    assert splitter.push("Don't worry, aren't you joining today?") == [
+        "Don't worry, aren't you joining today?"
+    ]
+
+
+def test_ascii_period_decimal_abbreviation_and_url_stay_strict() -> None:
+    """ASCII period, decimals, abbreviations, ellipses, and URLs never split at chunk boundary."""
+    splitter = IncrementalSentenceSplitter()
+    assert splitter.push("He completed B.Tech.") == []
+    assert splitter.push(" from Dr.") == []
+    assert splitter.push(" Sharma with 3.5 CGPA... please check https://example.com/page?") == []
+    assert splitter.push("id=1 right now.") == []
+    assert splitter.flush() == (
+        "He completed B.Tech. from Dr. Sharma with 3.5 CGPA... please check "
+        "https://example.com/page?id=1 right now."
+    )

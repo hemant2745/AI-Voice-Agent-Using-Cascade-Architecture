@@ -323,10 +323,29 @@ def test_runtime_summary_both_modes_identity_privacy_sqlite_and_non_overwrite(
         log_dir=tmp_path / "logs",
     )
     sara_pa_loaded = load_agent_profile(None, base_settings=base)
+    temp_pre_prompt = tmp_path / "temp_pre_prompt.txt"
+    temp_pre_prompt.write_text("You are Sara pre-counselling.", encoding="utf-8")
+    temp_pre_summary = tmp_path / "temp_pre_summary.txt"
+    temp_pre_summary.write_text("Return JSON for pre_counselling.", encoding="utf-8")
+    temp_pre_profile = tmp_path / "temp_pre_profile.json"
+    temp_pre_profile.write_text(
+        json.dumps(
+            {
+                "agent_id": "sara_pre_counselling",
+                "agent_name": "Sara",
+                "mode_label": "Pre-Counselling",
+                "prompt_path": str(temp_pre_prompt),
+                "summary_prompt": str(temp_pre_summary),
+                "summary_schema": "pre_counselling",
+                "role_adapter": "pre_counselling",
+            }
+        ),
+        encoding="utf-8",
+    )
     pre_loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        temp_pre_profile,
         base_settings=base,
-        base_dir=BASE_DIR,
+        base_dir=tmp_path,
     )
     # Neutral Settings() defaults to GENERAL (None), while explicit profiles resolve Sara modes
     assert app_main._resolve_runtime_agent_id(base) is None
@@ -677,7 +696,7 @@ def test_run_realtime_stt_summary_llm_timeout_does_not_interrupt_cleanup(
         log_dir=tmp_path / "logs",
     )
     pre_loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        "agents/pre_admission_profile.json",
         base_settings=base,
         base_dir=BASE_DIR,
     )
@@ -761,8 +780,8 @@ def test_run_realtime_stt_summary_llm_timeout_does_not_interrupt_cleanup(
     exported_files = list(export_dir.glob("summary_*.json"))
     assert len(exported_files) == 1
     payload = json.loads(exported_files[0].read_text(encoding="utf-8"))
-    assert payload["agent_id"] == "sara_pre_counselling"
-    assert payload["agent_mode"] == "Pre-Counselling"
+    assert payload["agent_id"] == "pre_admission"
+    assert payload["agent_mode"] == "Pre-Admission"
     assert payload["summary_source"] == "deterministic_fallback"
 
 
@@ -785,10 +804,29 @@ def test_call_status_mapping_for_pre_counselling_and_post_admission_outcomes(
         agent_name="Sara",
         log_dir=tmp_path / "logs",
     )
+    temp_pre_prompt = tmp_path / "status_pre_prompt.txt"
+    temp_pre_prompt.write_text("You are Sara pre-counselling.", encoding="utf-8")
+    temp_pre_summary = tmp_path / "status_pre_summary.txt"
+    temp_pre_summary.write_text("Return JSON for pre_counselling.", encoding="utf-8")
+    temp_pre_profile = tmp_path / "status_pre_profile.json"
+    temp_pre_profile.write_text(
+        json.dumps(
+            {
+                "agent_id": "sara_pre_counselling",
+                "agent_name": "Sara",
+                "mode_label": "Pre-Counselling",
+                "prompt_path": str(temp_pre_prompt),
+                "summary_prompt": str(temp_pre_summary),
+                "summary_schema": "pre_counselling",
+                "role_adapter": "pre_counselling",
+            }
+        ),
+        encoding="utf-8",
+    )
     pre_loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        temp_pre_profile,
         base_settings=base,
-        base_dir=BASE_DIR,
+        base_dir=tmp_path,
     )
     pa_loaded = load_agent_profile(None, base_settings=base)
 
@@ -931,12 +969,9 @@ def test_unicode_devanagari_and_hinglish_export_round_trip(tmp_path: Path) -> No
 
 
 def test_pre_counselling_identity_remains_unverified_and_prompt_enforces_neutral_wording() -> None:
-    from config.settings import BASE_DIR
+    from engine.post_call_summary import _DEFAULT_PRE_COUNSELLING_SUMMARY_PROMPT
 
-    prompt_text = (BASE_DIR / "prompts" / "pre_counselling_summary_prompt.txt").read_text(
-        encoding="utf-8"
-    )
-    lowered_prompt = prompt_text.lower()
+    lowered_prompt = _DEFAULT_PRE_COUNSELLING_SUMMARY_PROMPT.lower()
     assert "identity_verified is false" in lowered_prompt
     assert "unverified" in lowered_prompt
     assert "confirmed his identity" in lowered_prompt

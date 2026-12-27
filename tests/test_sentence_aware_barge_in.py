@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,9 +13,11 @@ import numpy as np
 
 import main as app_main
 from audio.vad import BargeInDetector, VoiceActivityDetector
+from config.settings import load_settings
 from conversation.barge_in import (
     SentenceAwareBargeInController,
     evaluate_barge_in_transcript,
+    is_probable_agent_echo,
 )
 from conversation.state import ConversationState, ConversationStateManager
 from services.sarvam_stt import TranscriptEvent
@@ -487,3 +491,326 @@ def test_acoustic_energy_alone_forwards_to_stt_without_stopping_speaker() -> Non
         assert not stt_q.empty()
 
     asyncio.run(_run())
+
+
+def test_phase_a_settings_defaults_and_short_question_policy(tmp_path: Path) -> None:
+    """Phase A settings default BARGE_IN_ALLOW_SHORT_QUESTIONS=false while keeping stop phrases & 7-word rule."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    settings = load_settings(
+        env_path=env_file,
+        require_api_keys=False,
+        require_gemini=False,
+        override_env=True,
+    )
+    assert settings.barge_in_allow_short_questions is False
+    assert settings.barge_in_short_reply_end_window_seconds == 1.5
+    assert settings.barge_in_candidate_silence_timeout_ms == 600
+    assert settings.barge_in_min_meaningful_words == 7
+    assert settings.barge_in_allow_short_stop_phrases is True
+
+    # 4-word side/background question must NOT interrupt under Phase A settings.
+    q_res = evaluate_barge_in_transcript(
+        "क्या हो गया भाई?",
+        is_final=True,
+        min_meaningful_words=settings.barge_in_min_meaningful_words,
+        allow_short_stop_phrases=settings.barge_in_allow_short_stop_phrases,
+        allow_short_questions=settings.barge_in_allow_short_questions,
+    )
+    assert q_res.should_interrupt is False
+
+    # Clear stop phrases still interrupt.
+    assert evaluate_barge_in_transcript(
+        "ruko",
+        is_final=False,
+        min_meaningful_words=settings.barge_in_min_meaningful_words,
+        allow_short_stop_phrases=settings.barge_in_allow_short_stop_phrases,
+        allow_short_questions=settings.barge_in_allow_short_questions,
+    ).should_interrupt is True
+    assert evaluate_barge_in_transcript(
+        "wait",
+        is_final=False,
+        min_meaningful_words=settings.barge_in_min_meaningful_words,
+        allow_short_stop_phrases=settings.barge_in_allow_short_stop_phrases,
+        allow_short_questions=settings.barge_in_allow_short_questions,
+    ).should_interrupt is True
+
+    # >=7 meaningful words (>6) still interrupt.
+    long_res = evaluate_barge_in_transcript(
+        "Mujhe apna admission process aur fees samajhna hai abhi",
+        is_final=True,
+        min_meaningful_words=settings.barge_in_min_meaningful_words,
+        allow_short_stop_phrases=settings.barge_in_allow_short_stop_phrases,
+        allow_short_questions=settings.barge_in_allow_short_questions,
+    )
+    assert long_res.should_interrupt is True
+    assert long_res.meaningful_word_count >= 7
+
+
+def test_phase_a_acoustic_gate_closes_on_empty_final_vad_end_and_silence_timeout(
+    caplog: Any,
+) -> None:
+    """Acoustic candidate closes on empty final, vad_speech_end, and sustained silence timeout."""
+    caplog.set_level(logging.INFO)
+    logger = logging.getLogger("test_phase_a_gate")
+
+    ctrl = SentenceAwareBargeInController(allow_short_questions=False)
+    display = app_main._TerminalPipelineDisplay(  # noqa: SLF001
+        "Sara",
+        logger,
+        is_playback_active=lambda: True,
+        barge_in_controller=ctrl,
+        short_reply_end_window_seconds=1.5,
+    )
+
+    reset_calls = 0
+
+    def _on_close() -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+
+    display.bind_acoustic_close_callback(_on_close)
+
+    # 1. Empty final during playback closes acoustic candidate.
+    ctrl.mark_acoustic_candidate()
+    display.record_acoustic_candidate_opened(ts_perf=10.0)
+    display.handle_event(TranscriptEvent(kind="final", text="   ", utterance_idx=1, language="hi-IN"))
+    assert ctrl.is_acoustic_candidate_active is False
+    assert reset_calls == 1
+    assert any("empty_final" in rec.message for rec in caplog.records)
+
+    # 2. vad_speech_end closes acoustic candidate.
+    ctrl.mark_acoustic_candidate()
+    display.record_acoustic_candidate_opened(ts_perf=12.0)
+    display.handle_event(TranscriptEvent(kind="vad_speech_end", text="", utterance_idx=2))
+    assert ctrl.is_acoustic_candidate_active is False
+    assert reset_calls == 2
+    assert any("vad_speech_end" in rec.message for rec in caplog.records)
+
+    # 3. Sustained quiet chunks close acoustic candidate via candidate_silence_timeout_ms.
+    async def _run_silence_timeout() -> None:
+        class _LocalMockSpeaker:
+            is_playing = True
+            current_playback_rms = 10.0
+            stop_calls = 0
+
+            def stop(self) -> None:
+                self.stop_calls += 1
+
+        raw_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        stt_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        playback_active = asyncio.Event()
+        playback_active.set()
+        stop_event = asyncio.Event()
+        sm = ConversationStateManager()
+        sm.transition(ConversationState.LISTENING, reason="init")
+        sm.transition(ConversationState.PROCESSING, reason="test")
+        sm.transition(ConversationState.GENERATING_SPEECH, reason="test")
+        sm.transition(ConversationState.SPEAKING, reason="test")
+        speaker = _LocalMockSpeaker()
+        barge_in = BargeInDetector(enabled=True, min_consecutive_chunks=2, preroll_chunks=2)
+        vad = VoiceActivityDetector(enabled=True)
+
+        gate = asyncio.create_task(
+            app_main._gate_microphone_audio(  # noqa: SLF001
+                raw_q,
+                stt_q,
+                playback_active,
+                stop_event,
+                logger,
+                vad=vad,
+                barge_in=barge_in,
+                speaker=speaker,  # type: ignore[arg-type]
+                state_manager=sm,
+                display=display,
+                barge_in_controller=ctrl,
+                candidate_silence_timeout_ms=200,
+                chunk_duration_ms=100,
+            )
+        )
+        loud = b"\xe8\x03" * 1600
+        quiet = b"\x00\x00" * 1600
+        await raw_q.put(loud)
+        await raw_q.put(loud)
+        await raw_q.put(quiet)
+        await raw_q.put(quiet)
+        await raw_q.put(quiet)
+        await asyncio.sleep(0.05)
+        await raw_q.put(None)
+        await gate
+
+        assert ctrl.is_acoustic_candidate_active is False
+
+    asyncio.run(_run_silence_timeout())
+    assert any("after silence timeout" in rec.message for rec in caplog.records)
+
+
+def test_phase_a_echo_rejection_and_exemptions(caplog: Any) -> None:
+    """Short transcripts matching agent speech are rejected as echo; names/courses/acks are exempt."""
+    agent_line = (
+        "मैं सारा बात कर रही हूँ College Vidya से। आपका Post Admission verification complete हो गया है, "
+        "क्या आपने Diploma complete कर लिया है?"
+    )
+    assert is_probable_agent_echo("आपका verification complete हो गया है", [agent_line]).is_echo is True
+    assert is_probable_agent_echo("Diploma complete कर लिया", [agent_line]).is_echo is True
+    # Single-word answers, short acks, and caller names must never be treated as echo.
+    assert is_probable_agent_echo("Haan", [agent_line]).is_echo is False
+    assert is_probable_agent_echo("MBA", [agent_line]).is_echo is False
+    assert (
+        is_probable_agent_echo(
+            "Vikram Patel",
+            ["Hi, क्या मेरी बात Vikram Patel जी से हो रही है?"],
+            exempt_phrases=("Vikram Patel",),
+        ).is_echo
+        is False
+    )
+
+    caplog.set_level(logging.INFO)
+    logger = logging.getLogger("test_phase_a_echo")
+    forwarded: list[str] = []
+    playback_flag = False
+    ctrl = SentenceAwareBargeInController(allow_short_questions=False)
+    display = app_main._TerminalPipelineDisplay(  # noqa: SLF001
+        "Sara",
+        logger,
+        on_final_transcript=lambda _tid, text: forwarded.append(text),
+        is_playback_active=lambda: playback_flag,
+        barge_in_controller=ctrl,
+        sensitive_values=("Aarav Sharma",),
+        short_reply_end_window_seconds=1.5,
+        exempt_echo_phrases=("Aarav Sharma",),
+    )
+    display.set_active_agent_speech(agent_line)
+
+    # 1. Echo during playback is rejected before deferring.
+    playback_flag = True
+    now = time.perf_counter()
+    display.record_acoustic_candidate_opened(ts_perf=now - 0.3)
+    display.handle_event(
+        TranscriptEvent(kind="final", text="आपका verification complete हो गया है", utterance_idx=10, language="hi-IN")
+    )
+    display.flush_deferred_finals(playback_end_ts=now, was_interrupted=False)
+    assert forwarded == []
+
+    # 2. Immediate post-playback echo is rejected before LLM.
+    playback_flag = False
+    display._playback_ended_at = now  # noqa: SLF001
+    display.handle_event(
+        TranscriptEvent(kind="final", text="Diploma complete कर लिया", utterance_idx=11, language="hi-IN")
+    )
+    assert forwarded == []
+    assert any("rejected_playback_echo" in rec.message for rec in caplog.records)
+    assert any("rejected_post_playback_echo" in rec.message for rec in caplog.records)
+
+
+def test_phase_a_noise_vs_genuine_short_answer_near_end_of_playback(caplog: Any) -> None:
+    """Mid-playback noise (>1.5s before end) is dropped; genuine short answer within 1.5s of end is delivered without stopping playback."""
+    caplog.set_level(logging.INFO)
+    logger = logging.getLogger("test_phase_a_window")
+    forwarded: list[str] = []
+    stop_calls = 0
+    playback_flag = True
+
+    def _on_interrupt(_res: Any) -> None:
+        nonlocal stop_calls
+        stop_calls += 1
+
+    ctrl = SentenceAwareBargeInController(
+        on_interrupt=_on_interrupt,
+        allow_short_questions=False,
+    )
+    display = app_main._TerminalPipelineDisplay(  # noqa: SLF001
+        "Sara",
+        logger,
+        on_final_transcript=lambda _tid, text: forwarded.append(text),
+        is_playback_active=lambda: playback_flag,
+        barge_in_controller=ctrl,
+        sensitive_values=("Vikram",),
+        short_reply_end_window_seconds=1.5,
+        exempt_echo_phrases=("Vikram",),
+    )
+    display.set_active_agent_speech("Hi, क्या मेरी बात Vikram जी से हो रही है?")
+
+    playback_end_ts = 100.0
+
+    # 1. Mid-playback noise / 4-word background side chatter started 4.0s before playback end -> dropped.
+    display.record_acoustic_candidate_opened(ts_perf=playback_end_ts - 4.0)
+    display.handle_event(TranscriptEvent(kind="final", text="क्या हो गया भाई?", utterance_idx=20, language="hi-IN"))
+    display.flush_deferred_finals(playback_end_ts=playback_end_ts, was_interrupted=False)
+    assert forwarded == []
+    assert stop_calls == 0
+
+    # 2. Genuine 1-word name ("Vikram") started 0.8s before playback ends -> does NOT stop playback, DOES flush after playback.
+    display.record_acoustic_candidate_opened(ts_perf=playback_end_ts - 0.8)
+    display.handle_event(TranscriptEvent(kind="final", text="Vikram", utterance_idx=21, language="en-IN"))
+    assert stop_calls == 0
+    assert forwarded == []
+    playback_flag = False
+    display.flush_deferred_finals(playback_end_ts=playback_end_ts, was_interrupted=False)
+    assert forwarded == ["Vikram"]
+    # Sensitive caller name must be masked in logs.
+    joined_logs = "\n".join(rec.message for rec in caplog.records)
+    assert "Vikram" not in joined_logs
+    assert "source=deferred_playback" in joined_logs
+
+    # 3. Genuine short course name ("Mechanical Engineering") or ack ("Haan") starting <=1.5s before playback end
+    # and finalized right after playback finishes -> accepted as post-playback answer.
+    forwarded.clear()
+    playback_flag = True
+    display.record_acoustic_candidate_opened(ts_perf=playback_end_ts - 0.4)
+    display.handle_event(TranscriptEvent(kind="partial", text="Mechanical", utterance_idx=22, language="en-IN"))
+    playback_flag = False
+    display.mark_open_utterances_stale(playback_end_ts=playback_end_ts)
+    display.handle_event(TranscriptEvent(kind="partial", text="Mechanical Engineering", utterance_idx=22, language="en-IN"))
+    display.handle_event(TranscriptEvent(kind="final", text="Mechanical Engineering", utterance_idx=22, language="en-IN"))
+    display.handle_event(TranscriptEvent(kind="final", text="Haan", utterance_idx=23, language="hi-IN"))
+    assert stop_calls == 0
+    assert forwarded == ["Mechanical Engineering", "Haan"]
+
+    # 4. Stale mid-playback background speech (>1.5s before playback end) with NO post-playback partial -> rejected as noise.
+    forwarded.clear()
+    playback_flag = True
+    display.record_acoustic_candidate_opened(ts_perf=playback_end_ts - 3.5)
+    display.handle_event(TranscriptEvent(kind="partial", text="अरे सुन", utterance_idx=24, language="hi-IN"))
+    playback_flag = False
+    display.mark_open_utterances_stale(playback_end_ts=playback_end_ts)
+    display.handle_event(TranscriptEvent(kind="final", text="अरे सुन भाई", utterance_idx=24, language="hi-IN"))
+    assert forwarded == []
+
+
+def test_phase_a_real_interruption_stops_playback_and_masks_logs(caplog: Any) -> None:
+    """Real interruption (>6 meaningful words or stop phrase) stops playback and emits masked logs."""
+    caplog.set_level(logging.INFO)
+    logger = logging.getLogger("test_phase_a_real")
+    interrupts: list[str] = []
+    playback_flag = True
+
+    display_holder: dict[str, Any] = {}
+    ctrl = SentenceAwareBargeInController(
+        on_interrupt=lambda res: interrupts.append(res.reason),
+        allow_short_questions=False,
+        safe_text_fn=lambda text: display_holder["d"]._safe_log_text(text),  # noqa: SLF001
+    )
+    display = app_main._TerminalPipelineDisplay(  # noqa: SLF001
+        "Sara",
+        logger,
+        is_playback_active=lambda: playback_flag,
+        barge_in_controller=ctrl,
+        sensitive_values=("Vikram Patel",),
+    )
+    display_holder["d"] = display
+
+    display.record_acoustic_candidate_opened(ts_perf=50.0)
+    display.handle_event(
+        TranscriptEvent(
+            kind="partial",
+            text="Vikram Patel bol raha hoon please ek minute rukiye mujhe question puchna hai",
+            utterance_idx=30,
+            language="hi-IN",
+        )
+    )
+    assert len(interrupts) == 1
+    assert interrupts[0] in {"short_stop_phrase", "min_meaningful_words_reached"}
+    joined_logs = "\n".join(rec.message for rec in caplog.records)
+    assert "Immediate barge-in triggered" in joined_logs
+    assert "Vikram Patel" not in joined_logs

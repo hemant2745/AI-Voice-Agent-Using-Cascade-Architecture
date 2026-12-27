@@ -158,12 +158,14 @@ def test_active_speech_suppresses_silence_prompt_while_genuine_silence_triggers_
     tmp_path: Path,
 ) -> None:
     loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        "agents/pre_admission_profile.json",
         base_settings=_base_settings(tmp_path),
         base_dir=BASE_DIR,
     )
     meta = dict(loaded.settings.agent_runtime_metadata)
     meta["proactive_opening"] = False  # isolate worker silence loop
+    meta.pop("opening_greeting", None)
+    meta.pop("fallback_opening_greeting", None)
 
     class _FakeSpeaker:
         is_playing = False
@@ -304,12 +306,14 @@ def test_tts_playback_completion_resets_timer_and_interrupted_tts_does_not_close
     tmp_path: Path,
 ) -> None:
     loaded = load_agent_profile_from_file(
-        "agents/pre_counselling_profile.json",
+        "agents/pre_admission_profile.json",
         base_settings=_base_settings(tmp_path),
         base_dir=BASE_DIR,
     )
     meta = dict(loaded.settings.agent_runtime_metadata)
     meta["proactive_opening"] = False
+    meta.pop("opening_greeting", None)
+    meta.pop("fallback_opening_greeting", None)
 
     clock = _FakeClock(0.0)
     sm = ConversationStateManager()

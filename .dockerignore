@@ -1,0 +1,39 @@
+.git/
+.gitignore
+.venv/
+backend/.venv/
+**/__pycache__/
+**/*.py[oc]
+.pytest_cache/
+backend/.pytest_cache/
+
+# Exclude all real environment files and keys from Docker build context
+.env
+.env.*
+backend/.env
+backend/.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Frontend is built and hosted separately on AWS Amplify
+frontend/
+node_modules/
+
+# Local artifacts, logs, databases, tests, and benchmarks
+call_outputs/
+exports/
+logs/
+reports/
+storage/*.db*
+*.db
+*.db-*
+*.sqlite*
+tests/
+backend/tests/
+benchmarks/
+tools/
+docs/
+CODEBASE_OVERVIEW.md

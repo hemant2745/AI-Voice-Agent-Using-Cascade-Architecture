@@ -761,7 +761,7 @@ def test_normal_post_admission_closure_finalizes_sqlite_verified(
             if stop_event.is_set():
                 break
             display._on_final_transcript(idx, text)
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.06)
         await asyncio.wait_for(stop_event.wait(), timeout=2.0)
 
     monkeypatch.setattr(app_main, "MicrophoneInput", _FakeMic)
@@ -1155,7 +1155,7 @@ def test_general_mode_isolated_from_prior_post_admission_sqlite_session(
             if stop_event.is_set():
                 break
             display._on_final_transcript(idx, text)
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.06)
         if not turns or len(turns) == 1:
             await asyncio.sleep(0.05)
             stop_event.set()

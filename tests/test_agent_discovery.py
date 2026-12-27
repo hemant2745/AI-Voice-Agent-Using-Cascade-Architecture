@@ -50,15 +50,29 @@ def _write_profile(
 def test_discover_agent_profiles_loads_repo_agents_and_aliases() -> None:
     registry = discover_agent_profiles()
 
-    assert set(registry.profiles_by_id.keys()) == {
+    expected_json_ids = {
+        "btech_qualification",
+        "pre_admission",
         "sara_post_admission",
-        "sara_pre_counselling",
         "sara_creator_club",
     }
+    assert expected_json_ids.issubset(registry.profiles_by_id.keys())
+    assert {
+        agent_id
+        for agent_id, entry in registry.profiles_by_id.items()
+        if entry.path.is_file() and entry.path.suffix == ".json"
+    } == expected_json_ids
+    assert "_template" not in registry.profiles_by_id
+    assert "_template" not in registry.folder_errors
     for expected_choice in (
+        "btech_qualification",
+        "btech",
+        "sara_btech_qualification",
+        "pre_admission",
+        "sara_pre_admission",
+        "lead_qualification",
         "sara_post_admission",
         "sara",
-        "sara_pre_counselling",
         "sara_creator_club",
         "creator_club",
     ):
@@ -68,7 +82,10 @@ def test_discover_agent_profiles_loads_repo_agents_and_aliases() -> None:
     assert registry.resolve("").profile.agent_id == "sara_post_admission"
     assert registry.resolve("sara").profile.agent_id == "sara_post_admission"
     assert registry.resolve("sara_post_admission").profile.agent_id == "sara_post_admission"
-    assert registry.resolve("sara_pre_counselling").profile.agent_id == "sara_pre_counselling"
+    assert registry.resolve("pre_admission").profile.agent_id == "pre_admission"
+    assert registry.resolve("sara_pre_admission").profile.agent_id == "pre_admission"
+    assert registry.resolve("btech_qualification").profile.agent_id == "btech_qualification"
+    assert registry.resolve("btech").profile.agent_id == "btech_qualification"
     assert registry.resolve("creator_club").profile.agent_id == "sara_creator_club"
     assert registry.resolve("sara_creator_club").profile.agent_id == "sara_creator_club"
 
@@ -189,10 +206,10 @@ def test_discover_agent_profiles_picks_up_new_profile_without_code_changes(
             "post_admission",
         ),
         (
-            ["--agent", "sara_pre_counselling"],
-            "sara_pre_counselling",
-            "prompts/pre_counselling_system_prompt.txt",
-            "pre_counselling",
+            ["--agent", "pre_admission"],
+            "pre_admission",
+            "prompts/pre_admission_system_prompt.txt",
+            "pre_admission",
         ),
         (
             ["--agent", "creator_club"],
@@ -205,6 +222,18 @@ def test_discover_agent_profiles_picks_up_new_profile_without_code_changes(
             "sara_creator_club",
             "prompts/creator_club_system_prompt.txt",
             "creator_club",
+        ),
+        (
+            ["--agent", "btech_qualification"],
+            "btech_qualification",
+            "prompts/btech_qualification_system_prompt.txt",
+            "btech_qualification",
+        ),
+        (
+            ["--agent", "btech"],
+            "btech_qualification",
+            "prompts/btech_qualification_system_prompt.txt",
+            "btech_qualification",
         ),
     ],
 )
@@ -246,13 +275,13 @@ def test_default_agent_env_overrides_and_explicit_agent_profile_preserved(
         assert overridden_loaded.loaded_prompt.path == custom_prompt.resolve()
 
     pre_loaded = app_main._resolve_cli_agent_profile(
-        app_main._parse_args(["--agent", "sara_pre_counselling"]),
+        app_main._parse_args(["--agent", "pre_admission"]),
         base_settings=base,
     )
-    assert pre_loaded.profile.agent_id == "sara_pre_counselling"
+    assert pre_loaded.profile.agent_id == "pre_admission"
     assert pre_loaded.profile.agent_name == "Sara"
     assert pre_loaded.loaded_prompt.path == (
-        BASE_DIR / "prompts" / "pre_counselling_system_prompt.txt"
+        BASE_DIR / "prompts" / "pre_admission_system_prompt.txt"
     ).resolve()
 
     ext_prompt = tmp_path / "external.txt"

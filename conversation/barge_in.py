@@ -103,6 +103,127 @@ class BargeInTranscriptDecision:
     meaningful_word_count: int
 
 
+@dataclass(frozen=True)
+class EchoMatchResult:
+    """Result of checking whether a short transcript echoes active agent speech."""
+
+    is_echo: bool
+    reason: str
+    overlap_ratio: float
+    matched_tokens: int
+
+
+def _normalize_match_tokens(text: str) -> tuple[str, ...]:
+    """Extract lowercase lexical tokens for overlap/echo comparison."""
+    return tuple(tok.lower() for tok in _TOKEN_RE.findall(text.strip()))
+
+
+def is_probable_agent_echo(
+    transcript: str,
+    agent_texts: Iterable[str],
+    *,
+    exempt_phrases: Iterable[str] = (),
+    max_words_to_check: int = MIN_BARGE_IN_MEANINGFUL_WORDS - 1,
+    min_token_overlap_ratio: float = 0.75,
+) -> EchoMatchResult:
+    """Return True when a short transcript closely matches recent agent speech (echo)."""
+    cand_tokens = _normalize_match_tokens(transcript)
+    if len(cand_tokens) < 2 or len(cand_tokens) > max(2, int(max_words_to_check)):
+        return EchoMatchResult(
+            is_echo=False,
+            reason="not_short_multiword",
+            overlap_ratio=0.0,
+            matched_tokens=0,
+        )
+
+    normalized_cand = " ".join(cand_tokens)
+    if normalized_cand in _NON_INTERRUPTING_SHORT_ACKS:
+        return EchoMatchResult(
+            is_echo=False,
+            reason="valid_short_ack",
+            overlap_ratio=0.0,
+            matched_tokens=0,
+        )
+
+    for exempt in exempt_phrases:
+        if not isinstance(exempt, str):
+            continue
+        exempt_tokens = _normalize_match_tokens(exempt)
+        if not exempt_tokens:
+            continue
+        exempt_norm = " ".join(exempt_tokens)
+        if normalized_cand == exempt_norm or (
+            len(cand_tokens) <= 2 and all(t in exempt_tokens for t in cand_tokens)
+        ):
+            return EchoMatchResult(
+                is_echo=False,
+                reason="exempt_identifier",
+                overlap_ratio=0.0,
+                matched_tokens=0,
+            )
+
+    agent_sentences = [
+        _normalize_match_tokens(txt)
+        for txt in agent_texts
+        if isinstance(txt, str) and txt.strip()
+    ]
+    if not agent_sentences:
+        return EchoMatchResult(
+            is_echo=False,
+            reason="no_active_agent_speech",
+            overlap_ratio=0.0,
+            matched_tokens=0,
+        )
+
+    agent_vocab = {tok for sent in agent_sentences for tok in sent}
+    matched_count = sum(1 for tok in cand_tokens if tok in agent_vocab)
+    overlap_ratio = matched_count / float(len(cand_tokens))
+
+    # Contiguous multi-word match against any actively spoken sentence
+    if len(normalized_cand) >= 8:
+        cand_len = len(cand_tokens)
+        for sent in agent_sentences:
+            if len(sent) < cand_len:
+                continue
+            for idx in range(len(sent) - cand_len + 1):
+                if sent[idx : idx + cand_len] == cand_tokens:
+                    return EchoMatchResult(
+                        is_echo=True,
+                        reason="agent_echo_contiguous_phrase",
+                        overlap_ratio=1.0,
+                        matched_tokens=cand_len,
+                    )
+
+    if len(cand_tokens) >= 3 and overlap_ratio >= min_token_overlap_ratio:
+        return EchoMatchResult(
+            is_echo=True,
+            reason="agent_echo_token_overlap",
+            overlap_ratio=round(overlap_ratio, 3),
+            matched_tokens=matched_count,
+        )
+
+    if (
+        len(cand_tokens) == 2
+        and matched_count == 2
+        and all(len(t) >= 3 for t in cand_tokens)
+    ):
+        for sent in agent_sentences:
+            if cand_tokens[0] in sent and cand_tokens[1] in sent:
+                return EchoMatchResult(
+                    is_echo=True,
+                    reason="agent_echo_pair_match",
+                    overlap_ratio=1.0,
+                    matched_tokens=2,
+                )
+
+    return EchoMatchResult(
+        is_echo=False,
+        reason="no_echo_match",
+        overlap_ratio=round(overlap_ratio, 3),
+        matched_tokens=matched_count,
+    )
+
+
 def count_meaningful_words(text: str) -> int:
     """Count non-filler, non-punctuation tokens in `text`."""
     cleaned = text.strip()
@@ -235,6 +356,7 @@ class SentenceAwareBargeInController:
         allow_short_stop_phrases: bool = True,
         allow_short_questions: bool = True,
         stop_phrases: Iterable[str] | None = None,
+        safe_text_fn: Callable[[str], str] | None = None,
     ) -> None:
         self._on_interrupt = on_interrupt
         self._min_meaningful_words = max(1, int(min_meaningful_words))
@@ -245,6 +367,7 @@ class SentenceAwareBargeInController:
             if stop_phrases is not None
             else None
         )
+        self._safe_text_fn = safe_text_fn
         self._pending_interruption: bool = False
         self._pending_reason: str | None = None
         self._pending_utterance_id: int | None = None
@@ -269,6 +392,10 @@ class SentenceAwareBargeInController:
     def mark_acoustic_candidate(self) -> None:
         """Open acoustic STT forwarding during playback without stopping speaker yet."""
         self._acoustic_candidate_active = True
+
+    def clear_acoustic_candidate(self) -> None:
+        """Stop playback-window echo forwarding after a finalized non-interrupting candidate."""
+        self._acoustic_candidate_active = False
 
     def clear_playback_state(self) -> None:
         """Reset transient playback-window candidate/pending state after playback stops."""
@@ -325,11 +452,16 @@ class SentenceAwareBargeInController:
             self._pending_interruption = True
             self._pending_reason = decision.reason
             self._pending_utterance_id = utterance_idx
+            masked_text = (
+                self._safe_text_fn(cleaned) if self._safe_text_fn is not None else cleaned
+            )
             logger.info(
-                "Immediate barge-in triggered (utterance=%s, reason=%s, meaningful_words=%d).",
+                "Immediate barge-in triggered (utterance=%s, kind=%s, reason=%s, meaningful_words=%d, text=%r).",
                 utterance_idx,
+                kind,
                 decision.reason,
                 decision.meaningful_word_count,
+                masked_text,
             )
             if self._on_interrupt is not None:
                 self._on_interrupt(decision)

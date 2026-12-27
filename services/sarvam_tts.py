@@ -30,37 +30,46 @@ from sarvamai.errors import (
 )
 
 from config.settings import Settings
+from services.provider_errors import (
+    TTSAudioError,
+    TTSAuthenticationError,
+    TTSConfigurationError,
+    TTSError,
+    TTSNetworkError,
+    TTSRateLimitError,
+    TTSTimeoutError,
+)
 
 logger = logging.getLogger("college_vidya_agent.sarvam_tts")
 
 MAX_TTS_CHARS_PER_REQUEST = 2400
 
 
-class SarvamTTSError(RuntimeError):
+class SarvamTTSError(TTSError):
     """Base error for Sarvam Text-to-Speech operations."""
 
 
-class SarvamTTSAuthenticationError(SarvamTTSError):
+class SarvamTTSAuthenticationError(SarvamTTSError, TTSAuthenticationError):
     """Raised when Sarvam API key is missing or rejected."""
 
 
-class SarvamTTSConfigurationError(SarvamTTSError):
+class SarvamTTSConfigurationError(SarvamTTSError, TTSConfigurationError):
     """Raised when Sarvam rejects TTS parameters (speaker, codec, language, etc.)."""
 
 
-class SarvamTTSRateLimitError(SarvamTTSError):
+class SarvamTTSRateLimitError(SarvamTTSError, TTSRateLimitError):
     """Raised when Sarvam TTS rate limit or quota is exceeded."""
 
 
-class SarvamTTSTimeoutError(SarvamTTSError):
+class SarvamTTSTimeoutError(SarvamTTSError, TTSTimeoutError):
     """Raised when a Sarvam TTS request times out."""
 
 
-class SarvamTTSNetworkError(SarvamTTSError):
+class SarvamTTSNetworkError(SarvamTTSError, TTSNetworkError):
     """Raised on network/transport errors while contacting Sarvam TTS."""
 
 
-class SarvamTTSAudioError(SarvamTTSError):
+class SarvamTTSAudioError(SarvamTTSError, TTSAudioError):
     """Raised when Sarvam returns empty, malformed, or undecodable audio."""
 
 
@@ -735,6 +744,148 @@ _TTS_SPOKEN_URL_RE = re.compile(
 )
 
 
+_HINDI_0_TO_99: tuple[str, ...] = (
+    "शून्य", "एक", "दो", "तीन", "चार", "पाँच", "छह", "सात", "आठ", "नौ",
+    "दस", "ग्यारह", "बारह", "तेरह", "चौदह", "पंद्रह", "सोलह", "सत्रह", "अठारह", "उन्नीस",
+    "बीस", "इक्कीस", "बाईस", "तेईस", "चौबीस", "पच्चीस", "छब्बीस", "सत्ताईस", "अट्ठाईस", "उनतीस",
+    "तीस", "इकतीस", "बत्तीस", "तैंतीस", "चौंतीस", "पैंतीस", "छत्तीस", "सैंतीस", "अड़तीस", "उनतालीस",
+    "चालीस", "इकतालीस", "बयालीस", "तैंतालीस", "चौवालीस", "पैंतालीस", "छियालीस", "सैंतालीस", "अड़तालीस", "उनचास",
+    "पचास", "इक्यावन", "बावन", "तिरेपन", "चौवन", "पचपन", "छप्पन", "सत्तावन", "अट्ठावन", "उनसठ",
+    "साठ", "इकसठ", "बासठ", "तिरेसठ", "चौंसठ", "पैंसठ", "छियासठ", "सड़सठ", "अड़सठ", "उनहत्तर",
+    "सत्तर", "इकहत्तर", "बहत्तर", "तिहत्तर", "चौहत्तर", "पचहत्तर", "छिहत्तर", "सतहत्तर", "अठहत्तर", "उनासी",
+    "अस्सी", "इक्यासी", "बयासी", "तिरासी", "चौरासी", "पचासी", "छियासी", "सत्तासी", "अठासी", "नवासी",
+    "नब्बे", "इक्यानवे", "बानवे", "तिरानवे", "चौरानवे", "पचानवे", "छियानवे", "सत्तानवे", "अट्ठानवे", "निन्यानवे",
+)
+
+_EN_UNDER_20: tuple[str, ...] = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+)
+_EN_TENS: tuple[str, ...] = (
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+)
+
+
+def _number_to_hindi_words(value: int) -> str | None:
+    """Convert non-negative integer (< 1 arab) into natural Hindi Devanagari words."""
+    if value < 0 or value > 99_99_99_999:
+        return None
+    if value == 0:
+        return _HINDI_0_TO_99[0]
+    parts: list[str] = []
+    crore, rem = divmod(value, 10_000_000)
+    if crore:
+        parts.append(f"{_HINDI_0_TO_99[crore]} करोड़")
+    lakh, rem = divmod(rem, 100_000)
+    if lakh:
+        parts.append(f"{_HINDI_0_TO_99[lakh]} लाख")
+    thousand, rem = divmod(rem, 1_000)
+    if thousand:
+        parts.append(f"{_HINDI_0_TO_99[thousand]} हज़ार")
+    hundred, rem = divmod(rem, 100)
+    if hundred:
+        parts.append(f"{_HINDI_0_TO_99[hundred]} सौ")
+    if rem:
+        parts.append(_HINDI_0_TO_99[rem])
+    return " ".join(parts)
+
+
+def _en_under_100(value: int) -> str:
+    if value < 20:
+        return _EN_UNDER_20[value]
+    tens, ones = divmod(value, 10)
+    return _EN_TENS[tens] if ones == 0 else f"{_EN_TENS[tens]} {_EN_UNDER_20[ones]}"
+
+
+def _number_to_english_indian_words(value: int) -> str | None:
+    """Convert non-negative integer (< 1 arab) into English words using Indian grouping."""
+    if value < 0 or value > 99_99_99_999:
+        return None
+    if value == 0:
+        return "zero"
+    parts: list[str] = []
+    crore, rem = divmod(value, 10_000_000)
+    if crore:
+        parts.append(f"{_en_under_100(crore)} crore")
+    lakh, rem = divmod(rem, 100_000)
+    if lakh:
+        parts.append(f"{_en_under_100(lakh)} lakh")
+    thousand, rem = divmod(rem, 1_000)
+    if thousand:
+        parts.append(f"{_en_under_100(thousand)} thousand")
+    hundred, rem = divmod(rem, 100)
+    if hundred:
+        parts.append(f"{_en_under_100(hundred)} hundred")
+    if rem:
+        parts.append(_en_under_100(rem))
+    return " ".join(parts)
+
+
+_TTS_CURRENCY_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(?:₹|Rs\.?|INR)\s*([0-9][0-9,]{0,11})(?![0-9.])(?:\s*(?:रुपये|रुपए|रु\.?|rupaye|rupees|rupee))?",
+    re.IGNORECASE,
+)
+_TTS_CURRENCY_SUFFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9.+:\-#/])([0-9][0-9,]{0,11})\s*(?:रुपये|रुपए|rupaye|rupees|rupee)(?![A-Za-z0-9\u0900-\u097F])",
+    re.IGNORECASE,
+)
+_TTS_COMMA_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9.+:\-#/])(\d{1,3}(?:,\d{2,3})+)(?![0-9.])"
+)
+_TTS_ROUND_THOUSAND_RE = re.compile(
+    r"(?<![A-Za-z0-9.+:\-#/])([1-9]\d{0,4}000)(?![0-9.:-])"
+)
+
+
+def _normalize_indian_currency_and_numbers(
+    text: str, *, in_hindi_context: bool
+) -> str:
+    """Expand Indian currency & grouped numbers so TTS never reads '₹10,000' as '10 rupay 0 0 0'."""
+    if not any(ch.isdigit() for ch in text):
+        return text
+
+    def _to_words(raw_digits: str) -> str | None:
+        clean_digits = raw_digits.replace(",", "")
+        if not clean_digits.isdigit():
+            return None
+        val = int(clean_digits)
+        return (
+            _number_to_hindi_words(val)
+            if in_hindi_context
+            else _number_to_english_indian_words(val)
+        )
+
+    def _replace_currency(match: re.Match[str]) -> str:
+        spoken = _to_words(match.group(1))
+        if spoken is None:
+            return match.group(0)
+        if in_hindi_context:
+            return f"{spoken} रुपये"
+        clean_val = int(match.group(1).replace(",", ""))
+        unit = "rupee" if clean_val == 1 else "rupees"
+        return f"{spoken} {unit}"
+
+    out = _TTS_CURRENCY_PREFIX_RE.sub(_replace_currency, text)
+    out = _TTS_CURRENCY_SUFFIX_RE.sub(_replace_currency, out)
+
+    def _replace_comma_number(match: re.Match[str]) -> str:
+        spoken = _to_words(match.group(1))
+        return spoken if spoken is not None else match.group(0)
+
+    out = _TTS_COMMA_NUMBER_RE.sub(_replace_comma_number, out)
+
+    def _replace_round_thousand(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        val = int(raw)
+        if val == 2000:
+            return match.group(0)
+        spoken = _to_words(raw)
+        return spoken if spoken is not None else match.group(0)
+
+    return _TTS_ROUND_THOUSAND_RE.sub(_replace_round_thousand, out)
+
+
 def _normalize_pronunciation_tokens(text: str) -> str:
     """Normalize punctuation and degree tokens for accurate Hindi and English TTS."""
     normalized = unicodedata.normalize("NFC", text.strip())
@@ -783,6 +934,9 @@ def prepare_tts_text_and_language(
     )
 
     normalized = expanded
+    normalized = _normalize_indian_currency_and_numbers(
+        normalized, in_hindi_context=in_hindi_context
+    )
     if in_hindi_context:
         normalized = _normalize_urdu_slips_in_hindi(normalized)
         normalized = _SARA_NAME_RE.sub("सारा", normalized)
@@ -1054,19 +1208,25 @@ class SarvamTTS:
         *,
         client_factory: Callable[[str], Any] | None = None,
     ) -> None:
-        if not settings.sarvam_api_key:
+        resolved_key_fn = getattr(settings, "resolved_tts_api_key", None)
+        api_key = (
+            resolved_key_fn()
+            if callable(resolved_key_fn)
+            else getattr(settings, "sarvam_api_key", "")
+        )
+        if not api_key:
             raise SarvamTTSAuthenticationError(
                 "Missing SARVAM_API_KEY in .env. Set SARVAM_API_KEY before using TTS."
             )
 
         self._settings = settings
         self._client_factory = client_factory or (
-            lambda api_key: AsyncSarvamAI(
-                api_subscription_key=api_key,
+            lambda key: AsyncSarvamAI(
+                api_subscription_key=key,
                 timeout=float(settings.sarvam_tts_timeout_seconds),
             )
         )
-        self._client: Any = self._client_factory(settings.sarvam_api_key)
+        self._client: Any = self._client_factory(api_key)
         self._audio_cache: OrderedDict[tuple[Any, ...], TTSResult] = OrderedDict()
         self._ws_lock = asyncio.Lock()
         self._ws_cm: Any | None = None

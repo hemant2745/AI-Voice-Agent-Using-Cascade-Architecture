@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import sounddevice as sd
+
+try:
+    import sounddevice as sd  # type: ignore[import-untyped]
+
+    _SOUNDDEVICE_IMPORT_ERROR: Exception | None = None
+except (ImportError, OSError) as exc:  # pragma: no cover - headless Linux without PortAudio
+    sd = None  # type: ignore[assignment]
+    _SOUNDDEVICE_IMPORT_ERROR = exc
 
 from audio.audio_utils import resample_pcm_int16
 
@@ -23,6 +32,15 @@ class SpeakerPlaybackError(RuntimeError):
     """Raised when speaker device selection or audio playback fails."""
 
 
+def _require_sounddevice() -> Any:
+    if sd is None:
+        detail = f": {_SOUNDDEVICE_IMPORT_ERROR}" if _SOUNDDEVICE_IMPORT_ERROR else ""
+        raise SpeakerPlaybackError(
+            f"Local speaker playback requires 'sounddevice' and PortAudio{detail}."
+        )
+    return sd
+
+
 @dataclass(frozen=True)
 class PlaybackResult:
     """Summary of a speaker playback operation."""
@@ -30,6 +48,9 @@ class PlaybackResult:
     duration_seconds: float
     interrupted: bool = False
     underflow_count: int = 0
+    started_at_perf: float | None = None
+    completed_at_perf: float | None = None
+    playback_wall_ms: float | None = None
 
 
 def _prepare_output_array(
@@ -109,10 +130,11 @@ class SpeakerPlayer:
         if cached is not None:
             return cached
 
+        sd_mod = _require_sounddevice()
         try:
-            devices = sd.query_devices()
-            default_out = sd.default.device[1] if sd.default.device else None
-        except sd.PortAudioError as exc:
+            devices = sd_mod.query_devices()
+            default_out = sd_mod.default.device[1] if sd_mod.default.device else None
+        except sd_mod.PortAudioError as exc:
             raise SpeakerPlaybackError(
                 f"Failed to query audio output devices: {exc}"
             ) from exc
@@ -209,6 +231,8 @@ class SpeakerPlayer:
         underflows = 0
         interrupted = False
         rms_envelope = 0.0
+        started_at_perf: float | None = None
+        completed_at_perf: float | None = None
 
         self._is_playing = True
         try:
@@ -234,10 +258,13 @@ class SpeakerPlayer:
                     block_rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
                     rms_envelope = max(block_rms, rms_envelope * 0.85)
                     self._current_playback_rms = rms_envelope
+                    if started_at_perf is None:
+                        started_at_perf = time.perf_counter()
                     underflowed = stream.write(chunk)
                     if underflowed:
                         underflows += 1
                     played_frames += len(chunk)
+            completed_at_perf = time.perf_counter()
         except sd.PortAudioError as exc:
             self._resolved_config_cache.clear()
             raise SpeakerPlaybackError(
@@ -254,10 +281,18 @@ class SpeakerPlayer:
                 dev_idx,
             )
 
+        wall_ms = (
+            round(max(0.0, (completed_at_perf - started_at_perf) * 1000.0), 2)
+            if started_at_perf is not None and completed_at_perf is not None
+            else 0.0
+        )
         return PlaybackResult(
             duration_seconds=played_frames / float(play_rate),
             interrupted=interrupted,
             underflow_count=underflows,
+            started_at_perf=started_at_perf,
+            completed_at_perf=completed_at_perf,
+            playback_wall_ms=wall_ms,
         )
 
     async def play(
@@ -304,6 +339,198 @@ class SpeakerPlayer:
 
             logger.info(
                 "[%s] Finished speaker playback (duration=%.2fs, interrupted=%s, underflows=%d).",
+                turn_label,
+                result.duration_seconds,
+                result.interrupted,
+                result.underflow_count,
+            )
+            return result
+
+    def _play_stream_blocking(
+        self,
+        chunk_queue: "queue.Queue[tuple[np.ndarray, int, int] | None]",
+        initial_rate: int,
+        initial_channels: int,
+        *,
+        should_continue: Callable[[], bool] | None = None,
+    ) -> PlaybackResult:
+        """Consume PCM audio chunks from `chunk_queue` into one continuous OutputStream."""
+        dev_idx, play_rate, play_channels = self._resolve_output_config(
+            initial_rate, initial_channels
+        )
+        block_frames = max(1, (play_rate * PLAYBACK_BLOCK_MS) // 1000)
+        played_frames = 0
+        underflows = 0
+        interrupted = False
+        rms_envelope = 0.0
+        started_at_perf: float | None = None
+        completed_at_perf: float | None = None
+
+        self._is_playing = True
+        try:
+            with sd.OutputStream(
+                samplerate=play_rate,
+                channels=play_channels,
+                device=dev_idx,
+                dtype="int16",
+            ) as stream:
+                while True:
+                    if self._cancel_event.is_set() or (
+                        should_continue is not None and not should_continue()
+                    ):
+                        interrupted = True
+                        abort_fn = getattr(stream, "abort", None)
+                        if callable(abort_fn):
+                            abort_fn()
+                        break
+                    try:
+                        item = chunk_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    samples, src_rate, src_channels = item
+                    output_array = _prepare_output_array(
+                        samples,
+                        source_rate=src_rate,
+                        target_rate=play_rate,
+                        source_channels=src_channels,
+                        target_channels=play_channels,
+                    )
+                    for start in range(0, len(output_array), block_frames):
+                        if self._cancel_event.is_set() or (
+                            should_continue is not None and not should_continue()
+                        ):
+                            interrupted = True
+                            abort_fn = getattr(stream, "abort", None)
+                            if callable(abort_fn):
+                                abort_fn()
+                            break
+                        chunk = np.ascontiguousarray(
+                            output_array[start : start + block_frames], dtype=np.int16
+                        )
+                        block_rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
+                        rms_envelope = max(block_rms, rms_envelope * 0.85)
+                        self._current_playback_rms = rms_envelope
+                        if started_at_perf is None:
+                            started_at_perf = time.perf_counter()
+                        if stream.write(chunk):
+                            underflows += 1
+                        played_frames += len(chunk)
+                    if interrupted:
+                        break
+            completed_at_perf = time.perf_counter()
+        except sd.PortAudioError as exc:
+            self._resolved_config_cache.clear()
+            raise SpeakerPlaybackError(
+                f"Failed during streamed speaker playback on device [{dev_idx}]: {exc}"
+            ) from exc
+        finally:
+            self._current_playback_rms = 0.0
+            self._is_playing = False
+
+        if underflows > 0:
+            logger.warning(
+                "Speaker streamed playback underflow detected (%d block(s)) on device [%d].",
+                underflows,
+                dev_idx,
+            )
+
+        wall_ms = (
+            round(max(0.0, (completed_at_perf - started_at_perf) * 1000.0), 2)
+            if started_at_perf is not None and completed_at_perf is not None
+            else 0.0
+        )
+        return PlaybackResult(
+            duration_seconds=played_frames / float(play_rate),
+            interrupted=interrupted,
+            underflow_count=underflows,
+            started_at_perf=started_at_perf,
+            completed_at_perf=completed_at_perf,
+            playback_wall_ms=wall_ms,
+        )
+
+    async def play_stream(
+        self,
+        chunks: AsyncIterator[Any],
+        *,
+        turn_id: int | None = None,
+        should_continue: Callable[[], bool] | None = None,
+    ) -> PlaybackResult:
+        """Stream multiple audio chunks smoothly through a single continuous PortAudio stream."""
+        turn_label = f"TURN {turn_id:03d}" if turn_id is not None else "TURN ---"
+        chunk_iter = chunks.__aiter__()
+        first_chunk: Any | None = None
+        while True:
+            if should_continue is not None and not should_continue():
+                return PlaybackResult(duration_seconds=0.0, interrupted=True, underflow_count=0)
+            try:
+                candidate = await chunk_iter.__anext__()
+            except StopAsyncIteration:
+                return PlaybackResult(duration_seconds=0.0, interrupted=False, underflow_count=0)
+            if candidate is not None and getattr(candidate, "samples", None) is not None and len(candidate.samples) > 0:
+                first_chunk = candidate
+                break
+
+        first_rate = int(getattr(first_chunk, "sample_rate", 22050))
+        first_channels = int(getattr(first_chunk, "channels", 1))
+        if first_rate <= 0 or first_channels <= 0:
+            raise SpeakerPlaybackError("sample_rate and channels must be > 0.")
+
+        async with self._play_lock:
+            if should_continue is not None and not should_continue():
+                return PlaybackResult(duration_seconds=0.0, interrupted=True, underflow_count=0)
+            self._cancel_event.clear()
+            chunk_queue: "queue.Queue[tuple[np.ndarray, int, int] | None]" = queue.Queue()
+            chunk_queue.put((first_chunk.samples, first_rate, first_channels))
+
+            async def _pump_remaining() -> None:
+                try:
+                    async for nxt in chunk_iter:
+                        if should_continue is not None and not should_continue():
+                            break
+                        if nxt is not None and getattr(nxt, "samples", None) is not None and len(nxt.samples) > 0:
+                            chunk_queue.put(
+                                (
+                                    nxt.samples,
+                                    int(getattr(nxt, "sample_rate", first_rate)),
+                                    int(getattr(nxt, "channels", first_channels)),
+                                )
+                            )
+                finally:
+                    chunk_queue.put(None)
+
+            logger.info(
+                "[%s] Starting streamed speaker playback (rate=%d Hz, channels=%d).",
+                turn_label,
+                first_rate,
+                first_channels,
+            )
+            pump_task = asyncio.create_task(_pump_remaining())
+            try:
+                result = await asyncio.to_thread(
+                    self._play_stream_blocking,
+                    chunk_queue,
+                    first_rate,
+                    first_channels,
+                    should_continue=should_continue,
+                )
+            except asyncio.CancelledError:
+                self.stop()
+                raise
+            finally:
+                if not pump_task.done():
+                    pump_task.cancel()
+                await asyncio.gather(pump_task, return_exceptions=True)
+                aclose_fn = getattr(chunk_iter, "aclose", None)
+                if callable(aclose_fn):
+                    try:
+                        await aclose_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            logger.info(
+                "[%s] Finished streamed speaker playback (duration=%.2fs, interrupted=%s, underflows=%d).",
                 turn_label,
                 result.duration_seconds,
                 result.interrupted,

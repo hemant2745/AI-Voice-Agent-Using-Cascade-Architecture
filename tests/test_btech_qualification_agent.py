@@ -78,14 +78,19 @@ def test_btech_qualification_discovery_aliases_prompt_and_config(tmp_path: Path)
         "Diploma Holders of India",
         "Telegram group के member हैं",
         "one-to-one",
-        "overall industry scenario",
-        "job options available",
-        "बदलाव ला सकता है",
+        "active job roles",
+        "practical skills",
         "better job opportunities",
+        "specialization या branch",
         "highest qualification",
-        "higher studies",
-        "counselor का callback किस time चाहते हैं",
+        "क्या आप अभी जॉब करते हैं?",
+        "कितने साल का work experience है",
+        "WITHOUT explaining why",
+        "Do NOT volunteer or mention any minimum 1-year experience requirement unprompted",
+        "online B.Tech करने की planning कर रहे हैं",
+        "counselor का callback किस preferred time पर चाहते हैं",
         "किसी भी समय call कर सकते हैं",
+        "preferred time पर call करके",
         "DYNAMIC Q&A & SMART FALLBACKS",
         "आपने यह group join किया हुआ है और वहीं से आपकी details हमारे पास आई हैं",
         "preference note कर ली गई है",
@@ -95,10 +100,9 @@ def test_btech_qualification_discovery_aliases_prompt_and_config(tmp_path: Path)
     ):
         assert required_fragment in prompt_text
     assert prompt_text.index("Stage 2 (Telegram Community + Full One-to-One Mentorship Pitch FIRST") < prompt_text.index("Stage 3 (Qualification Questions")
-    assert prompt_text.index("Stage 3 (Qualification Questions") < prompt_text.index("Stage 4 (Convenient Callback Time Question)")
+    assert prompt_text.index("Stage 3 (Qualification Questions") < prompt_text.index("Stage 4 (Preferred Callback Time Question")
     assert "permanent member" not in prompt_text.lower()
     assert "1:1" not in prompt_text
-    assert "B.Tech के बारे में सोचा है" not in prompt_text
     assert "Quality purpose" not in (loaded.profile.opening_greeting or "")
     assert "record ho rahi" not in (loaded.profile.opening_greeting or "").lower()
 
@@ -598,6 +602,8 @@ def test_btech_qualification_multilingual_tts_and_summary_contract(tmp_path: Pat
             "diploma_status": "Completed",
             "specialization": "Mechanical Engineering",
             "employment_status": "Working",
+            "work_experience_years": "2 years",
+            "planning_for_btech": "Yes",
             "eligibility_status": "Eligible",
             "career_goal": "Career growth alongside current job",
             "telegram_status": "Existing Member",
@@ -646,3 +652,147 @@ def test_btech_qualification_multilingual_tts_and_summary_contract(tmp_path: Pat
     assert as_dict["details"]["lead_disposition"] == "Qualified"
     assert as_dict["details"]["specialization"] == "Mechanical Engineering"
     assert as_dict["details"]["preferred_callback_time"] == "Today 5:00 PM"
+
+
+def test_btech_qualification_natural_conversation_and_17_edge_scenarios(tmp_path: Path) -> None:
+    """Verify prompt/adapter coverage across all 17 conversational, eligibility, resume, and privacy scenarios."""
+    loaded = app_main._resolve_cli_agent_profile(
+        app_main._parse_args(["--agent", "btech_qualification"]),
+        base_settings=_base_settings(tmp_path),
+    )
+    prompt_text = loaded.loaded_prompt.text
+
+    # Prompt covers natural personality, non-robotic transitions, smart adaptation A-L, and all 5 workflow stages
+    for expected in (
+        "PERSONALITY, NATURAL TRANSITIONS & VOICE RULES",
+        "10–30 words",
+        "Next question",
+        "Stage 1A (Friendly Name Verification Only)",
+        "Stage 1B (Intro + Telegram Group + 2-Min Permission)",
+        "Stage 2 (Telegram Community + Full One-to-One Mentorship Pitch FIRST -> Ask Agreement)",
+        "Stage 3 (Qualification Questions — ONLY AFTER Mentorship Session Agreement)",
+        "Stage 4 (Preferred Callback Time Question — Mandatory for BOTH Eligible & Non-Eligible)",
+        "Stage 5 (Warm Closing)",
+        "क्या आप अभी जॉब करते हैं?",
+        "Are you currently working?",
+        "आपको कितने साल का work experience है?",
+        "How many years of experience do you have?",
+        "Do NOT volunteer or mention any minimum 1-year experience requirement unprompted",
+        "career की शुरुआत कर रहे हैं",
+        "B.Tech Graduate",
+        "Is this session free?",
+        "Fees, Universities, Approvals",
+        "Last Completed Stage",
+    ):
+        assert expected in prompt_text
+
+    ctx_file = app_main.load_context_file(
+        BASE_DIR / "context_btech_qualification_sample.json",
+        context_fields=loaded.profile.context_fields,
+        base_dir=BASE_DIR,
+    )
+    settings = app_main.apply_context_to_settings(loaded.settings, ctx_file)
+
+    class _EchoLLM:
+        provider_name = "gemini"
+        model_name = "gemini-3.5-flash-lite"
+
+        def reset_conversation_history(self) -> None:
+            return None
+
+        async def generate(self, request: LLMRequest) -> LLMResponse:
+            return LLMResponse(
+                text="जी धन्यवाद, आगे बताइए।",
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                latency_seconds=0.01,
+            )
+
+    def _new_engine(extra_ctx: dict[str, Any] | None = None) -> tuple[GenericRoleAdapter, ConversationEngine]:
+        data = dict(settings.agent_runtime_metadata)
+        if extra_ctx:
+            data.update(extra_ctx)
+        adapter = GenericRoleAdapter(
+            context_data=data,
+            context_fields=loaded.profile.context_fields,
+            close_on=loaded.profile.close_on,
+            opening_greeting=settings.agent_opening_greeting,
+            fallback_opening_greeting=settings.agent_fallback_opening_greeting,
+            agent_name=settings.agent_name,
+            mode_label=loaded.profile.mode_label,
+            stage_1b_fast_reply=data.get("stage_1b_fast_reply"),
+            stage_2_fast_reply=data.get("stage_2_fast_reply"),
+        )
+        router = FallbackLLMRouter(primary=_EchoLLM(), system_prompt=loaded.loaded_prompt.text)
+        return adapter, ConversationEngine(router, loaded_prompt=loaded.loaded_prompt, role_adapter=adapter)
+
+    # Scenarios 1, 5, 6, 17: Normal agreement -> pitch before questions -> working with 2 yrs exp -> callback
+    ad1, eng1 = _new_engine()
+    g1 = asyncio.run(eng1.generate_and_evaluate(eng1.prepare_turn("Haan main Vikram Patel bol raha hoon"), turn_id=1, generation_id=0))
+    eng1.finalize_turn(interrupted=False)
+    assert g1 is not None and g1.used_forced_reply is True
+    assert "Diploma Holders of India Telegram group के member हैं?" in g1.final_reply
+
+    g2 = asyncio.run(eng1.generate_and_evaluate(eng1.prepare_turn("Haan bataiye"), turn_id=2, generation_id=0))
+    eng1.finalize_turn(interrupted=False)
+    assert g2 is not None and g2.used_forced_reply is True
+    assert "one-to-one mentorship session" in g2.final_reply
+
+    # Scenario 2: Decline session keeps 1 rebuttal opportunity (close_on=["wrong_person"]) without closing
+    ad_dec, eng_dec = _new_engine()
+    eng_dec.prepare_turn("Haan main Vikram Patel bol raha hoon")
+    eng_dec.finalize_turn(interrupted=False)
+    p_dec = eng_dec.prepare_turn("Not interested in this session")
+    assert p_dec.forced_reply is None
+    assert ad_dec.is_call_closed is False
+
+    # Scenarios 3 & 4 & 11: Unpunctuated questions bypass fast replies (group source, fees, approvals)
+    for q_text in (
+        "kaun sa telegram group hai",
+        "aapko mera number kaise mila",
+        "is session ki fees kitni hai ya koi charges hain",
+        "kya universities approved hain",
+    ):
+        ad_q, _ = _new_engine()
+        ad_q.prepare_turn("Haan main Vikram Patel bol raha hoon")
+        ad_q.finalize_turn(interrupted=False)
+        pq = ad_q.prepare_turn(q_text)
+        assert pq.forced_reply is None, f"{q_text!r} must reach LLM instead of Stage 2 fast reply"
+
+    # Scenarios 7, 8, 9, 10, 13, 14: Fresher, incomplete diploma, B.Tech done, combined info, unclear, busy stay open
+    for open_reply in (
+        "Yes I am Vikram Patel, I completed B.Tech and working with 2 years experience",
+        "Haan main Vikram hoon, abhi busy hoon baad me call kijiye",
+    ):
+        ad_open, _ = _new_engine()
+        p_open = ad_open.prepare_turn(open_reply)
+        assert p_open.forced_reply is None  # combined details or busy go straight to LLM naturally
+        assert ad_open.is_call_closed is False
+
+    # Scenario 12: Switching to English switches active_language and bypasses Hindi Stage 2 fast reply
+    ad_lang, _ = _new_engine()
+    ad_lang.prepare_turn("Yes I am Vikram Patel", detected_language="en-IN", language_confidence=0.9)
+    ad_lang.finalize_turn(interrupted=False)
+    p_en = ad_lang.prepare_turn("Yes please go ahead and explain this in English", detected_language="en-IN", language_confidence=0.95)
+    assert ad_lang.active_language == "en-IN"
+    assert p_en.active_language == "en-IN"
+    assert p_en.forced_reply is None
+
+    # Scenario 15: Wrong number closes cleanly and reveals no gated details
+    ad_wp, eng_wp = _new_engine(
+        {"assigned_counselor_name": "Neha Kapoor", "telegram_invite_link": "https://t.me/+secret"}
+    )
+    p_wp = eng_wp.prepare_turn("Wrong number hai, main Vikram nahi hoon")
+    asyncio.run(eng_wp.generate_and_evaluate(p_wp, turn_id=1, generation_id=0))
+    eng_wp.finalize_turn(interrupted=False)
+    assert ad_wp.wrong_person_detected is True
+    assert ad_wp.is_call_closed is True
+    assert "Neha Kapoor" not in (p_wp.runtime_context or "")
+    assert "secret" not in (p_wp.runtime_context or "")
+
+    # Scenario 16: Resuming from `last_completed_stage` exposes it post-verification only
+    ad_res, _ = _new_engine({"last_completed_stage": "stage_2_mentorship_pitch"})
+    p_unver = ad_res.prepare_turn("Who is calling?")
+    assert "stage_2_mentorship_pitch" not in (p_unver.runtime_context or "")
+    p_ver = ad_res.prepare_turn("Haan main Vikram Patel bol raha hoon")
+    assert "stage_2_mentorship_pitch" in (p_ver.runtime_context or "")

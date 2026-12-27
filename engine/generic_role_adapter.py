@@ -310,7 +310,15 @@ def _collect_protected_context_values(
 ) -> tuple[str, ...]:
     """Collect non-name context values that must stay hidden before identity verification."""
     protected: list[str] = []
-    for field_name in context_fields:
+    candidate_keys = list(dict.fromkeys([
+        *context_fields,
+        "phone_number",
+        "registered_phone",
+        "email",
+        "registered_email",
+        "telegram_invite_link",
+    ]))
+    for field_name in candidate_keys:
         if field_name in _NAME_CONTEXT_KEYS:
             continue
         raw = context_data.get(field_name)
@@ -321,6 +329,32 @@ def _collect_protected_context_values(
             if cleaned and cleaned not in protected:
                 protected.append(cleaned)
     return tuple(protected)
+
+
+def _collect_never_disclose_context_values(
+    context_data: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Collect invite links/URLs that must NEVER be spoken by TTS even after verification."""
+    never: list[str] = []
+    for k, raw in context_data.items():
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        lower_k = str(k).lower()
+        lower_v = cleaned.lower()
+        is_url_field = (
+            lower_k == "telegram_invite_link"
+            or lower_k.endswith("_link")
+            or lower_k.endswith("_url")
+            or "http://" in lower_v
+            or "https://" in lower_v
+            or "t.me/" in lower_v
+        )
+        if is_url_field and cleaned not in never:
+            never.append(cleaned)
+    return tuple(never)
 
 
 _PURE_PERMISSION_REPLY_RE = re.compile(
@@ -343,14 +377,14 @@ _PURE_PERMISSION_REPLY_RE = re.compile(
 
 
 _LATIN_QUESTION_HINT_RE = re.compile(
-    r"\b(?:what|which|why|how|when|where|who|whom|whose|fees?|cost|price|explain|"
+    r"\b(?:what|which|why|how|when|where|who|whom|whose|fees?|charges?|cost|price|explain|approved|approval|"
     r"kya|kaun|kaunsa|kaun\s+sa|konsa|kis|kisko|kiske|kahan|kab|kaisa|kaise|kaisi|"
     r"kitna|kitni|kitne|kyun|kyu)\b",
     re.IGNORECASE,
 )
 _DEVANAGARI_QUESTION_HINT_RE = re.compile(
     r"(?:क्या|कौन|कौनसा|कौन\s+सा|किस|किसको|किसके|कहाँ|कहां|कब|कैसा|कैसे|कैसी|"
-    r"कितना|कितनी|कितने|क्यों|किसलिए)"
+    r"कितना|कितनी|कितने|क्यों|किसलिए|शुल्क|फीस)"
 )
 
 
@@ -366,12 +400,111 @@ def _looks_like_question(text: str) -> bool:
     return _DEVANAGARI_QUESTION_HINT_RE.search(cleaned) is not None
 
 
+_EXPLICIT_ENGLISH_REQUEST_PATTERNS = (
+    "in english",
+    "speak english",
+    "english please",
+    "only english",
+    "english mein",
+    "english me",
+    "अंग्रेजी",
+    "इंग्लिश",
+    "english में",
+)
+
+
+def _prefers_explicit_english(lowered: str) -> bool:
+    return _contains_any(lowered, _EXPLICIT_ENGLISH_REQUEST_PATTERNS)
+
+
 def _is_pure_permission_reply(text: str) -> bool:
     """Return True only when caller gives pure 2-minute permission without questions."""
     cleaned = text.strip()
     if not cleaned or _looks_like_question(cleaned):
         return False
     return _PURE_PERMISSION_REPLY_RE.match(cleaned) is not None
+
+
+_QUALIFICATION_INFO_RE = re.compile(
+    r"(?:"
+    r"\b(?:diploma|degree|b\.?tech|branch|specialization|specialisation|"
+    r"mechanical|electrical|civil|electronics|computer|cs|it|automobile|"
+    r"job|working|work|experience|exp|fresher|freshers|unemployed|searching|"
+    r"year|years|yr|yrs|month|months|goal|goals|career|planning|plan|"
+    r"callback|call\s*back|time|timing|schedule|morning|afternoon|evening|night|"
+    r"\d{1,2}\s*(?:pm|am|p\.m\.|a\.m\.)|fees?|cost|charges?|university|universities|college|approved|approval|"
+    r"info|information|details?|doubt|question|busy|later|tomorrow|kal|aaj|"
+    r"btech|completed?|complete|pursuing|passout|pass\s*out|kar\s+liya|kar\s+raha|karta|karti|"
+    r"shaam|subah|dopahar|baje|saal|mahine|abhi\s+nahi|soch|shayad|maybe|unsure)\b|"
+    r"डिप्लोमा|डिग्री|बीटेक|बी\.?टेक|ब्रांच|स्पेशलाइजेशन|"
+    r"मैकेनिकल|इलेक्ट्रिकल|सिविल|इलेक्ट्रॉनिक्स|कंप्यूटर|"
+    r"जॉब|नौकरी|काम|अनुभव|साल|महीने|फ्रेशर|"
+    r"करियर|गोल|प्लान|कॉल\s*बैक|टाइम|समय|सुबह|शाम|दोपहर|बजे|"
+    r"फीस|शुल्क|जानकारी|यूनिवर्सिटी|कॉलेज|व्यस्त|बाद\s+में|कल|शायद|सोच|पता\s+नहीं"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _contains_qualification_info(text: str) -> bool:
+    """Return True when text contains qualification, Q&A, hesitation, or scheduling terms."""
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    return _QUALIFICATION_INFO_RE.search(cleaned) is not None
+
+
+_STAGE3_SESSION_OBJECT_PATTERN = (
+    r"(?:(?:ये|यह|इस|this|the|that|a)\s+)?"
+    r"(?:(?:free|फ्री)\s+)?"
+    r"(?:(?:one[- ]to[- ]one|1[- ]to[- ]1)\s+)?"
+    r"(?:(?:mentorship|मेंटरशिप|career\s+guidance)\s+)?"
+    r"(?:session|सेशन|mentorship|से\s+(?:sir|सर)|se\s+(?:sir|सर))"
+)
+
+_PURE_STAGE3_AGREEMENT_RE = re.compile(
+    r"^(?:"
+    r"(?:yes|yeah|yep|sure|okay|ok|definitely|absolutely|of\s+course)"
+    r"(?:[,\s]+(?:please|sure|definitely|go\s+ahead))?|"
+    r"(?:yes|yeah|yep|sure|okay|ok)[,\s]+(?:i\s+(?:am|'m)\s+interested|interested)"
+    rf"(?:\s+(?:in|for)\s+{_STAGE3_SESSION_OBJECT_PATTERN})?|"
+    r"(?:yes|yeah|yep|sure)[,\s]+(?:i\s+(?:want|would\s+like)\s+(?:to\s+(?:take|join|attend))?|"
+    r"please\s+(?:proceed|go\s+ahead|schedule|book))"
+    rf"(?:\s+{_STAGE3_SESSION_OBJECT_PATTERN})?|"
+    rf"i\s+(?:am|'m)\s+interested(?:\s+(?:in|for)\s+{_STAGE3_SESSION_OBJECT_PATTERN})?|"
+    rf"interested(?:\s+(?:hoon|hu|hun|हूँ|हूं))?(?:\s+(?:in|for)\s+{_STAGE3_SESSION_OBJECT_PATTERN})?|"
+    r"(?:haan|han|haanji|hanji|haan\s+ji|han\s+ji|ji|ji\s+haan|ji\s+han)"
+    r"(?:[,\s]+(?:ji[,\s]+)?(?:bilkul|zaroor|bataiye|batao|boliye|"
+    r"interested(?:\s+(?:hoon|hu|hun))?|"
+    rf"(?:main\s+|mujhe\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?(?:lena|karna|judna|join\s+karna|attend\s+karna)\s+"
+    rf"(?:chahunga|chahungi|chahta\s+hu[n]?|chahti\s+hu[n]?|hai)(?:\s+{_STAGE3_SESSION_OBJECT_PATTERN})?))?|"
+    rf"(?:bilkul|zaroor|thik\s+hai|theek\s+hai)(?:[,\s]+(?:(?:main\s+|mujhe\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?(?:lena|karna|judna)\s+(?:chahunga|chahungi|hai)(?:\s+{_STAGE3_SESSION_OBJECT_PATTERN})?))?|"
+    r"(?:हाँ|हां|हाँ\s+जी|हां\s+जी|जी|जी\s+हाँ|जी\s+हां)"
+    r"(?:[,\s]+(?:जी[,\s]+)?(?:बिल्कुल|ज़रूर|जरूर|बताइए|बताओ|बोलिए|"
+    rf"(?:मैं\s+|मुझे\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?interested\s+(?:हूँ|हूं)|"
+    rf"(?:मैं\s+|मुझे\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?(?:इंटरेस्टेड\s+(?:हूँ|हूं))|"
+    rf"(?:मैं\s+|मुझे\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?(?:लेना|करना|जुड़ना|जॉइन\s+करना|अटेंड\s+करना)\s+"
+    rf"(?:चाहूँगा|चाहूंगा|चाहूँगी|चाहूंगी|चाहता\s+हूँ|चाहती\s+हूँ|है)"
+    rf"(?:\s+{_STAGE3_SESSION_OBJECT_PATTERN})?))?|"
+    rf"(?:मैं\s+|मुझे\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?(?:लेना|करना|जुड़ना)\s+"
+    rf"(?:चाहूँगा|चाहूंगा|चाहूँगी|चाहूंगी)(?:\s+{_STAGE3_SESSION_OBJECT_PATTERN})?|"
+    rf"(?:बिल्कुल|ज़रूर|जरूर|ठीक\s+है|बिल्कुल\s+ठीक\s+है)(?:[,\s]+(?:मैं\s+|मुझे\s+)?(?:(?:{_STAGE3_SESSION_OBJECT_PATTERN})\s+)?(?:लेना|करना|जुड़ना)\s+(?:चाहूँगा|चाहूंगा|चाहूँगी|चाहूंगी|है)(?:\s+{_STAGE3_SESSION_OBJECT_PATTERN})?)?"
+    r")(?:[\s,.।॥!?]*(?:sir|सर|जी|please)?)?(?:[\s,.।॥!?]*)$",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_stage3_agreement(text: str) -> bool:
+    """Return True strictly for pure Stage 2 mentorship agreement with no questions/details."""
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    if (
+        not cleaned
+        or _looks_like_question(cleaned)
+        or _DECLINE_PIVOT_RE.search(cleaned) is not None
+        or _contains_qualification_info(cleaned)
+    ):
+        return False
+    return _PURE_STAGE3_AGREEMENT_RE.match(cleaned) is not None
 
 
 class GenericRoleAdapter:
@@ -394,6 +527,7 @@ class GenericRoleAdapter:
         initial_stage: str = "identity_check",
         stage_1b_fast_reply: str | None = None,
         stage_2_fast_reply: str | None = None,
+        stage_3_fast_reply: str | None = None,
     ) -> None:
         self._context_data: dict[str, Any] = dict(context_data) if context_data else {}
         self._context_fields: tuple[str, ...] = tuple(context_fields)
@@ -418,12 +552,14 @@ class GenericRoleAdapter:
             if self._require_identity_verification
             else ()
         )
+        never_disclose_values = _collect_never_disclose_context_values(self._context_data)
 
         self._security_state = SecurityState()
         self._policy = SecurityPolicy(
             require_identity_verification=self._require_identity_verification,
             target_names=self._target_names,
             protected_values=protected_values,
+            never_disclose_values=never_disclose_values,
             secrets_to_redact=tuple(secrets_to_redact),
         )
         self._input_gate = InputSecurityGate(self._policy)
@@ -440,8 +576,20 @@ class GenericRoleAdapter:
             if isinstance(stage_2_fast_reply, str) and stage_2_fast_reply.strip()
             else None
         )
+        self._stage_3_fast_reply: str | None = (
+            stage_3_fast_reply.strip()
+            if isinstance(stage_3_fast_reply, str) and stage_3_fast_reply.strip()
+            else None
+        )
         self._stage_1b_sent: bool = False
         self._stage_2_sent: bool = False
+        raw_last_stage = str(self._context_data.get("last_completed_stage") or "").strip().lower()
+        self._stage_3_sent: bool = any(
+            marker in raw_last_stage
+            for marker in ("stage_3", "stage_4", "stage_5", "diploma", "experience", "callback")
+        )
+        self._post_stage2_llm_turn_seen: bool = False
+        self._qualification_info_seen: bool = False
         self._non_question_turns_after_greeting: int = 0
         self._pending_close: bool = False
         self._call_closed: bool = False
@@ -708,16 +856,35 @@ class GenericRoleAdapter:
         self._pending_close = False
         self._update_stage_for_intent(intent)
 
+        if _contains_qualification_info(cleaned):
+            self._qualification_info_seen = True
+
         if (
             self._stage_1b_fast_reply is not None
             and not self._stage_1b_sent
             and not was_verified_before
             and self.identity_verified
+            and not _prefers_explicit_english(lowered)
             and not _looks_like_question(cleaned)
             and intent not in ("not_interested", "counsellor_requested", "unsure")
             and not _contains_any(
                 lowered,
-                ("busy", "later", "call back", "callback", "व्यस्त", "बाद में", "कॉल बैक"),
+                (
+                    "busy",
+                    "later",
+                    "call back",
+                    "callback",
+                    "diploma",
+                    "btech",
+                    "b.tech",
+                    "working",
+                    "experience",
+                    "व्यस्त",
+                    "बाद में",
+                    "कॉल बैक",
+                    "डिप्लोमा",
+                    "अनुभव",
+                ),
             )
         ):
             self._stage_1b_sent = True
@@ -737,6 +904,7 @@ class GenericRoleAdapter:
         if (
             self._stage_2_fast_reply is not None
             and not self._stage_2_sent
+            and not _prefers_explicit_english(lowered)
             and (self._stage_1b_sent or self._non_question_turns_after_greeting >= 1)
             and intent not in ("not_interested", "counsellor_requested", "unsure")
             and _is_pure_permission_reply(cleaned)
@@ -754,6 +922,34 @@ class GenericRoleAdapter:
                 input_gate_result=gate_res,
                 skip_history_commit=False,
             )
+
+        if (
+            self._stage_3_fast_reply is not None
+            and not self._stage_3_sent
+            and self._stage_2_sent
+            and not self._post_stage2_llm_turn_seen
+            and not self._qualification_info_seen
+            and self.identity_verified
+            and not _prefers_explicit_english(lowered)
+            and intent in ("interested", "continue")
+            and _is_pure_stage3_agreement(cleaned)
+        ):
+            self._stage_3_sent = True
+            self._stage = "active"
+            return PreparedTurn(
+                user_text=cleaned,
+                runtime_context=self._build_runtime_context(),
+                forced_reply=self._stage_3_fast_reply,
+                call_closed=self.is_call_closed,
+                wrong_person_detected=False,
+                stage_label=self._stage,
+                active_language=self._active_language,
+                input_gate_result=gate_res,
+                skip_history_commit=False,
+            )
+
+        if self._stage_2_sent:
+            self._post_stage2_llm_turn_seen = True
 
         if not _looks_like_question(cleaned) and intent not in (
             "not_interested",
@@ -816,3 +1012,46 @@ class GenericRoleAdapter:
             self._call_closed = True
             self._security_state.mark_closed()
             self._pending_close = False
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Capture mutable adapter and security flags before a turn for rollback."""
+        return {
+            "security": (
+                self._security_state.identity_verified,
+                self._security_state.wrong_person_detected,
+                self._security_state.locked_down,
+                self._security_state.call_closed,
+            ),
+            "stage": self._stage,
+            "stage_1b_sent": self._stage_1b_sent,
+            "stage_2_sent": self._stage_2_sent,
+            "stage_3_sent": self._stage_3_sent,
+            "post_stage2_llm_turn_seen": self._post_stage2_llm_turn_seen,
+            "qualification_info_seen": self._qualification_info_seen,
+            "non_question_turns_after_greeting": self._non_question_turns_after_greeting,
+            "pending_close": self._pending_close,
+            "call_closed": self._call_closed,
+            "wrong_person_detected": self._wrong_person_detected,
+            "last_reply_privacy_blocked": self._last_reply_privacy_blocked,
+            "active_language": self._active_language,
+        }
+
+    def restore_state(self, snapshot: dict[str, Any]) -> None:
+        """Restore mutable adapter and security state when a pre-audio LLM turn is superseded."""
+        id_ver, wrong, locked, closed = snapshot["security"]
+        self._security_state.identity_verified = id_ver
+        self._security_state.wrong_person_detected = wrong
+        self._security_state.locked_down = locked
+        self._security_state.call_closed = closed
+        self._stage = snapshot["stage"]
+        self._stage_1b_sent = snapshot["stage_1b_sent"]
+        self._stage_2_sent = snapshot["stage_2_sent"]
+        self._stage_3_sent = snapshot["stage_3_sent"]
+        self._post_stage2_llm_turn_seen = snapshot["post_stage2_llm_turn_seen"]
+        self._qualification_info_seen = snapshot["qualification_info_seen"]
+        self._non_question_turns_after_greeting = snapshot["non_question_turns_after_greeting"]
+        self._pending_close = snapshot["pending_close"]
+        self._call_closed = snapshot["call_closed"]
+        self._wrong_person_detected = snapshot["wrong_person_detected"]
+        self._last_reply_privacy_blocked = snapshot["last_reply_privacy_blocked"]
+        self._active_language = snapshot["active_language"]

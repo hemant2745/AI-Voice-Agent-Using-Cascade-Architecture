@@ -23,6 +23,7 @@ class LLMRequest:
     history: tuple[LLMMessage, ...] = ()
     turn_id: int | None = None
     timeout_seconds: float | None = None
+    first_token_timeout_seconds: float | None = None
     generation_id: int | None = None
 
 

@@ -189,6 +189,15 @@ def is_meaningless_filler(text: str) -> bool:
     return all(_is_filler_token(token) for token in tokens)
 
 
+def is_valid_short_response(text: str) -> bool:
+    """Return True when normalized `text` matches a known valid short answer/ack."""
+    tokens = _TOKEN_RE.findall(text.strip())
+    if not tokens:
+        return False
+    normalized = " ".join(tok.lower() for tok in tokens)
+    return normalized in _VALID_SHORT_RESPONSES
+
+
 def is_incomplete_speech_fragment(
     text: str,
     *,

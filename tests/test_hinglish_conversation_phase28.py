@@ -177,3 +177,60 @@ def test_hindi_and_english_dominant_hinglish_preserve_student_info_and_privacy()
         assert "+919876543210" not in g_en.final_reply
 
     asyncio.run(_run())
+
+
+def test_post_admission_prompt_and_adapter_require_mentor_elaboration_and_question_endings() -> None:
+    """Sara must elaborate mentor academic/non-academic support and never stop without asking a question."""
+    prompt_path = (
+        Path(__file__).resolve().parent.parent / "prompts" / "sara_system_prompt.txt"
+    )
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+    assert "never stop after giving information — stop ONLY when you have asked a clear question" in prompt_text
+    assert "any academic and non-academic query" in prompt_text
+    assert "consult or contact their mentor anytime" in prompt_text
+
+    student = _sample_student()
+    adapter = PostAdmissionContextAdapter(student)
+
+    # 1. Identity verification -> CONGRATULATIONS asks experience question without stopping.
+    p_cong = adapter.prepare_turn("Yes, I am Aarav Sharma.")
+    assert adapter.stage == PostAdmissionStage.CONGRATULATIONS
+    assert p_cong.runtime_context is not None
+    assert "WITHOUT stopping immediately ask how their admission and counselling experience" in p_cong.runtime_context
+    assert "any academic or non-academic query" in p_cong.runtime_context
+    adapter.finalize_turn(interrupted=False)
+    assert adapter.stage == PostAdmissionStage.RECORDING_DISCLOSURE
+
+    # 2. Answering feedback during RECORDING_DISCLOSURE transitions directly to MENTOR_INTRO_AND_SUPPORT.
+    p_mentor = adapter.prepare_turn("The admission and counselling experience was very helpful.")
+    assert adapter.stage == PostAdmissionStage.MENTOR_INTRO_AND_SUPPORT
+    assert p_mentor.runtime_context is not None
+    assert "any academic and non-academic query" in p_mentor.runtime_context
+    assert "consult or contact their mentor anytime" in p_mentor.runtime_context
+    assert "WITHOUT stopping immediately ask ONLY whether the student has uploaded their required documents" in p_mentor.runtime_context
+    adapter.finalize_turn(interrupted=False)
+    assert adapter.stage == PostAdmissionStage.DOCUMENT_FOLLOWUP
+
+    # 3. DOCUMENT_FOLLOWUP when not uploaded ends with a follow-up question.
+    p_doc_no = adapter.prepare_turn("No, I have not uploaded my documents yet.")
+    assert p_doc_no.runtime_context is not None
+    assert "end this turn with a follow-up question" in p_doc_no.runtime_context
+    adapter.finalize_turn(interrupted=False)
+    assert adapter.stage == PostAdmissionStage.REFERRAL_PROGRAM
+
+
+def test_post_admission_recording_disclosure_preserves_ack_progression() -> None:
+    """Pure neutral ack at RECORDING_DISCLOSURE still advances to COUNSELOR_FEEDBACK with non-stop guidance."""
+    student = _sample_student()
+    adapter = PostAdmissionContextAdapter(student)
+
+    adapter.prepare_turn("Yes, I am Aarav Sharma.")
+    adapter.finalize_turn(interrupted=False)
+    assert adapter.stage == PostAdmissionStage.RECORDING_DISCLOSURE
+
+    p_ack = adapter.prepare_turn("Okay, thank you.")
+    assert adapter.stage == PostAdmissionStage.RECORDING_DISCLOSURE
+    assert p_ack.runtime_context is not None
+    assert "Do NOT stop on a statement" in p_ack.runtime_context
+    adapter.finalize_turn(interrupted=False)
+    assert adapter.stage == PostAdmissionStage.COUNSELOR_FEEDBACK

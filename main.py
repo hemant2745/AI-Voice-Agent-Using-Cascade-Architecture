@@ -34,13 +34,17 @@ from engine import (
     generate_post_call_summary,
     load_agent_profile,
     load_agent_profile_from_file,
+    load_agent_profile_from_folder,
     load_agent_prompt,
     load_context_file,
+    parse_agent_folder,
     resolve_summary_schema,
     validate_student_and_context_compatibility,
 )
 from runtime import (
     GEMINI_503_FALLBACK_TEXT,
+    GEMINI_TIMEOUT_FALLBACK_TEXT,
+    GEMINI_TIMEOUT_FALLBACK_TEXT_HI,
     HEALTHY_SESSION_RESET_SECONDS,
     INITIAL_BACKOFF_SECONDS,
     MAX_CONSECUTIVE_RETRIES,
@@ -88,6 +92,9 @@ from runtime import (
 )
 from security import OutputGateAction, OutputGateResult
 from services.gemini_llm import GeminiLLM
+from services.gnani_prisma_stt import GnaniPrismaSTT
+from services.gnani_timbre_tts import GnaniTimbreTTS, GnaniTTSError
+from services.provider_errors import STTError, TTSError
 from services.sarvam_stt import SarvamSTT
 from services.sarvam_tts import SarvamTTS, SarvamTTSError
 from storage import DEFAULT_DB_PATH, DEFAULT_EXPORT_DIR, CallMode, SQLiteCallStorage
@@ -106,6 +113,11 @@ __all__ = [
     "DEFAULT_EXPORT_DIR",
     "GEMINI_503_FALLBACK_TEXT",
     "GeminiLLM",
+    "GnaniPrismaSTT",
+    "GnaniTTSError",
+    "GnaniTimbreTTS",
+    "STTError",
+    "TTSError",
     "GenericRoleAdapter",
     "HEALTHY_SESSION_RESET_SECONDS",
     "INITIAL_BACKOFF_SECONDS",
@@ -177,10 +189,12 @@ __all__ = [
     "get_windows_mic_mute_state",
     "load_agent_profile",
     "load_agent_profile_from_file",
+    "load_agent_profile_from_folder",
     "load_agent_prompt",
     "load_context_file",
     "load_settings",
     "main",
+    "parse_agent_folder",
     "resolve_summary_schema",
     "run",
     "run_realtime_stt",

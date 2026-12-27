@@ -97,6 +97,60 @@ Run Sara with microphone Device 9:
 uv run python agent.py --device 9
 ```
 
+Run a specific agent with a per-call context file:
+
+```powershell
+uv run python main.py --agent pre_admission --context-file context_pre_admission_sample.json
+```
+
+## Adding an Agent
+
+Adding a new voice agent requires no Python changes. Use either **folder-based agents** (recommended) or JSON profiles under `agents/`.
+
+### Option A: Folder-Based Agent (Recommended)
+
+Copy `agents/_template/` to `agents/<agent_id>/` (directories starting with `_` or `.` are skipped during discovery). Each folder needs `prompt.md`, `agent.env`, and an optional `summary.md`:
+
+1. **Create `agents/payment_reminder/prompt.md`** with your agent's instructions.
+2. **Create `agents/payment_reminder/summary.md`** *(optional)* if you want a post-call JSON summary exported to `exports/`. If omitted, no summary is generated.
+3. **Create `agents/payment_reminder/agent.env`** using uppercase profile field names (API keys stay in the root `.env`):
+
+```env
+AGENT_NAME=Maya
+MODE_LABEL=Payment Reminder
+OPENING_GREETING=नमस्ते, मैं Maya बात कर रही हूँ। क्या मेरी बात {student_name} जी से हो रही है?
+FALLBACK_OPENING_GREETING=नमस्ते, मैं Maya बात कर रही हूँ। क्या आप थोड़ा समय बात कर सकते हैं?
+CONTEXT_FIELDS=student_name,due_amount
+CLOSE_ON=not_interested,wrong_person
+PROACTIVE_OPENING=true
+REQUIRE_IDENTITY_VERIFICATION=true
+```
+
+> **Folder Agent Defaults & Rules:**
+> - `AGENT_NAME` is **required** in `agent.env` (never defaults to `Sara`).
+> - `AGENT_ID` defaults to the folder name (`payment_reminder`); `ROLE_ADAPTER` defaults to `generic`; `summary.md` in the same folder is used automatically when present.
+> - `REQUIRE_IDENTITY_VERIFICATION` defaults to `true`: when `true`, your `--context-file` JSON must include `student_name` (or `full_name`) so caller identity can be verified, otherwise all other `CONTEXT_FIELDS` are withheld. Set `REQUIRE_IDENTITY_VERIFICATION=false` for general/inbound agents without identity verification.
+> - Values in `agent.env` are read in isolation (never injected into `os.environ`) and unknown keys (including API keys) are rejected.
+
+4. **Create a per-call context JSON** (`payment_reminder_context.json`):
+
+```json
+{
+  "student_name": "Meera Joshi",
+  "due_amount": "Rs 14,000"
+}
+```
+
+5. **Run the new folder agent**:
+
+```powershell
+uv run python main.py --agent payment_reminder --context-file payment_reminder_context.json
+```
+
+### Option B: Legacy JSON Profile Agent
+
+You can also define a JSON profile in `agents/`, a prompt file in `prompts/`, an optional summary prompt file in `prompts/`, and an optional `--context-file` JSON:
+
 ## Running Tests
 
 ### Run the Full Test Suite
@@ -116,7 +170,15 @@ uv run pytest -v
 ```text
 College-Vidya-Post-Admission-Agent/
 ├── agent.py                        # Primary terminal entry point
-├── main.py                         # Async two-way voice conversation engine
+├── main.py                         # Facade entry point re-exporting runtime symbols
+├── runtime/                        # Split runtime orchestration
+│   ├── __init__.py
+│   ├── _compat.py                  # Monkeypatch-compatible symbol lookup bridge
+│   ├── agent_loading.py            # Agent profile discovery & context loading
+│   ├── call_loop.py                # Two-way audio/VAD/STT/LLM/TTS voice loop
+│   ├── cli.py                      # CLI argument parsing, banner & storage commands
+│   └── summary_runner.py           # Post-call summary orchestration & JSON export
+├── agents/                         # JSON agent profiles (`--agent` auto-discovery)
 ├── pyproject.toml                  # Project metadata and dependencies
 ├── uv.lock                         # Locked dependency graph
 ├── .env                            # Local secrets & settings (gitignored)

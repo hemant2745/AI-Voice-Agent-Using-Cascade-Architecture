@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -20,6 +21,7 @@ from security import (
 from workflows.context_builder import format_referral_reward
 from workflows.models import (
     DocumentStatus,
+    FeedbackSentiment,
     FeedbackSummary,
     PostAdmissionStage,
     StudentContext,
@@ -145,6 +147,9 @@ def _append_mentor_context(
             lines.append(
                 f"- Mentor Contact Sharing Process (TRUSTED): {mentor_contact_sharing_process.strip()}"
             )
+        lines.append(
+            "- Mentor Responsibility: Responsible for helping the student with any academic or non-academic query throughout their degree; clearly tell the student that if they have any kind of query (academic or non-academic), they can consult or contact their mentor anytime."
+        )
         lines.append("- Mentor Phone Policy: NEVER share any mentor phone number")
     else:
         lines.append("- Assigned Mentor: Unavailable in current record")
@@ -371,7 +376,12 @@ def build_post_admission_runtime_context(
             lines.append(
                 f"- Program: {student.program_name or 'Unavailable in current record'}"
             )
-            if stage == PostAdmissionStage.RECORDING_DISCLOSURE:
+            if stage == PostAdmissionStage.CONGRATULATIONS:
+                lines.append(
+                    "- Stage Guidance: Warmly congratulate the student using their verified University and Program and note this is a quick welcome/verification call, "
+                    "then WITHOUT stopping immediately ask how their admission and counselling experience with College Vidya has been (always end this turn with a clear question)."
+                )
+            elif stage == PostAdmissionStage.RECORDING_DISCLOSURE:
                 if recording_authorized:
                     lines.append("- Recording Disclosure: Authorized for this turn")
                 else:
@@ -381,6 +391,9 @@ def build_post_admission_runtime_context(
                 lines.append(
                     f"- Admission Counselor (NOT Assigned Mentor): {student.counselor_name or 'Unavailable in current record'}"
                 )
+                lines.append(
+                    "- Stage Guidance: Do NOT stop on a statement — share the recording notice only if authorized, otherwise proceed directly and end this turn by asking how their admission and counselling experience with College Vidya has been."
+                )
         elif stage == PostAdmissionStage.COUNSELOR_FEEDBACK:
             lines.append(
                 f"- Admission Counselor (NOT Assigned Mentor): {student.counselor_name or 'Unavailable in current record'}"
@@ -389,10 +402,15 @@ def build_post_admission_runtime_context(
                 lines.append(
                     f"- Counselor Feedback Captured: sentiment={counselor_feedback.sentiment.value}"
                 )
+            else:
+                lines.append(
+                    "- Stage Guidance: Ask clearly how the student's admission and counselling experience with College Vidya has been (end this turn with a question)."
+                )
         elif stage == PostAdmissionStage.MENTOR_INTRO_AND_SUPPORT:
             lines.append(
-                "- Stage Guidance: Introduce the assigned mentor clearly (name, role, support hours, and how contact details will be shared), "
-                "then smoothly ask ONLY whether the student has uploaded their required documents or not (do NOT mention verified, under-review, or pending documents)."
+                "- Stage Guidance: Acknowledge their admission feedback briefly, introduce the assigned mentor clearly (verified name, role, support hours in full weekday names, and how contact details will be shared), "
+                "elaborate clearly that the mentor is responsible for helping with any academic and non-academic query and advise the student that if they have any kind of query—academic or non-academic—they can consult or contact their mentor anytime, "
+                "and WITHOUT stopping immediately ask ONLY whether the student has uploaded their required documents or not (do NOT mention verified, under-review, or pending documents)."
             )
         elif stage == PostAdmissionStage.DOCUMENT_FOLLOWUP:
             mentor_ref = (
@@ -403,13 +421,14 @@ def build_post_admission_runtime_context(
             if document_upload_answer == "not_uploaded":
                 lines.append(
                     "- Student Document Answer: NOT UPLOADED YET. Kindly ask the student to upload their documents as fast as possible so they can get LMS access as soon as possible, "
-                    f"and also tell them that if they need any help in their documentation process, they should kindly contact {mentor_ref}, who will guide them in uploading the documents and choosing the right documents."
+                    f"and also tell them that if they need any help in their documentation process, they should kindly contact {mentor_ref}, who will guide them in uploading the documents and choosing the right documents. "
+                    "Do NOT stop after giving this guidance — immediately end this turn with a follow-up question asking whether they are facing any issue or confusion with uploading documents."
                 )
             else:
                 lines.append(
                     "- Stage Guidance: Ask simply whether the student has uploaded their documents or not (do NOT mention which documents are verified, pending, or under review). "
-                    "If they say yes, greet warmly with 'Great!' and move on; if they say no, ask them to upload fast for timely LMS access and contact "
-                    f"{mentor_ref} for help in uploading and choosing the right documents."
+                    "If they say yes, greet warmly with 'Great!' and move on; if they say no, ask them to upload fast for timely LMS access, consult "
+                    f"{mentor_ref} for help in uploading and choosing the right documents, and immediately ask if they are facing any issue uploading them."
                 )
         elif stage == PostAdmissionStage.CV_KIT_EXPLANATION:
             _append_benefit_context(lines, student, topic="cv_kit")
@@ -435,14 +454,24 @@ def build_post_admission_runtime_context(
                     "and if they refer anyone from their contacts who takes admission through College Vidya in any university, "
                     f"they get a referral amount of {reward_txt} from College Vidya, which depends from university to university."
                 )
+            lines.append(
+                "- Stage Continuity Rule: Do NOT stop after sharing Referral Program details — smoothly inform the student that feedback form links will be shared for their honest feedback, "
+                "remind them they can consult their mentor anytime for any academic or non-academic query, and end this turn by asking clearly if they have any questions or doubts."
+            )
         elif stage == PostAdmissionStage.CREATOR_CLUB:
             _append_benefit_context(lines, student, topic="creator_club")
         elif stage == PostAdmissionStage.QUESTIONS_AND_CONCERNS:
             if support_contact_authorized and student.support_contact:
                 lines.append(f"- College Vidya Support Contact: {student.support_contact}")
+            lines.append(
+                "- Stage Guidance: Answer the student's question concisely using verified context (if unsure, advise consulting their mentor anytime for any academic or non-academic query), "
+                "and end by asking if they have any other questions or concerns before closing (never stop on a statement without a question unless closing)."
+            )
         elif stage == PostAdmissionStage.CALL_CLOSURE:
             # Minimal closing context only; avoid disclosing unrelated university/program details.
-            pass
+            lines.append(
+                "- Stage Guidance: Thank the student warmly, congratulate again, remind them to consult their mentor anytime for any academic or non-academic query, and close warmly."
+            )
 
     if prior_fragment:
         lines.append(
@@ -1023,6 +1052,16 @@ class PostAdmissionContextAdapter:
                             self._unresolved_concerns.append(fb.unresolved_complaint)
                         self._mark_completed("counselor_feedback")
                         self._stage = PostAdmissionStage.MENTOR_INTRO_AND_SUPPORT
+                elif self._stage == PostAdmissionStage.RECORDING_DISCLOSURE:
+                    fb = extract_feedback_from_text(cleaned)
+                    if fb is not None and (
+                        fb.sentiment != FeedbackSentiment.NEUTRAL or fb.rating is not None
+                    ):
+                        self._counselor_feedback = fb
+                        if fb.unresolved_complaint:
+                            self._unresolved_concerns.append(fb.unresolved_complaint)
+                        self._mark_completed("counselor_feedback")
+                        self._stage = PostAdmissionStage.MENTOR_INTRO_AND_SUPPORT
                 elif self._stage == PostAdmissionStage.DOCUMENT_FOLLOWUP:
                     upload_answer = classify_document_upload_response(cleaned)
                     if upload_answer == "uploaded":
@@ -1235,3 +1274,68 @@ class PostAdmissionContextAdapter:
             "discussed_topics": list(self._discussed_topics),
             "call_closed": self._security_state.call_closed,
         }
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Capture mutable adapter & security flags before a turn for pre-audio rollback."""
+        return {
+            "security": (
+                self._security_state.identity_verified,
+                self._security_state.wrong_person_detected,
+                self._security_state.locked_down,
+                self._security_state.call_closed,
+            ),
+            "stage": self._stage,
+            "active_language": self._active_language,
+            "opening_delivered": self._opening_delivered,
+            "busy_prompted": self._busy_prompted,
+            "wrong_person_prompted": self._wrong_person_prompted,
+            "awaiting_unavailable_callback": self._awaiting_unavailable_callback,
+            "unavailable_callback_note": self._unavailable_callback_note,
+            "counselor_feedback": copy.deepcopy(self._counselor_feedback),
+            "document_upload_answer": self._document_upload_answer,
+            "unresolved_concerns": list(self._unresolved_concerns),
+            "completed_topics": list(self._completed_topics),
+            "discussed_topics": list(self._discussed_topics),
+            "last_reply_privacy_blocked": self._last_reply_privacy_blocked,
+            "last_turn_was_fragment": self._last_turn_was_fragment,
+            "last_turn_was_off_stage_topic": self._last_turn_was_off_stage_topic,
+            "last_prepared_user_text": self._last_prepared_user_text,
+            "last_output_gate_result": self._last_output_gate_result,
+            "identity_clarification_count": self._identity_clarification_count,
+            "last_turn_interrupted": self._last_turn_interrupted,
+            "consecutive_fragment_count": self._consecutive_fragment_count,
+            "last_fragment_text": self._last_fragment_text,
+            "interrupted_stage": getattr(self, "_interrupted_stage", None),
+            "interrupted_user_utterance": getattr(self, "_interrupted_user_utterance", None),
+        }
+
+    def restore_state(self, snapshot: dict[str, Any]) -> None:
+        """Restore mutable adapter & security state when a pre-audio LLM turn is superseded."""
+        id_ver, wrong, locked, closed = snapshot["security"]
+        self._security_state.identity_verified = id_ver
+        self._security_state.wrong_person_detected = wrong
+        self._security_state.locked_down = locked
+        self._security_state.call_closed = closed
+        self._stage = snapshot["stage"]
+        self._active_language = snapshot["active_language"]
+        self._opening_delivered = snapshot["opening_delivered"]
+        self._busy_prompted = snapshot["busy_prompted"]
+        self._wrong_person_prompted = snapshot["wrong_person_prompted"]
+        self._awaiting_unavailable_callback = snapshot["awaiting_unavailable_callback"]
+        self._unavailable_callback_note = snapshot["unavailable_callback_note"]
+        self._counselor_feedback = copy.deepcopy(snapshot["counselor_feedback"])
+        self._document_upload_answer = snapshot["document_upload_answer"]
+        self._unresolved_concerns = list(snapshot["unresolved_concerns"])
+        self._completed_topics = list(snapshot["completed_topics"])
+        self._discussed_topics = list(snapshot["discussed_topics"])
+        self._last_reply_privacy_blocked = snapshot["last_reply_privacy_blocked"]
+        self._last_turn_was_fragment = snapshot["last_turn_was_fragment"]
+        self._last_turn_was_off_stage_topic = snapshot["last_turn_was_off_stage_topic"]
+        self._last_prepared_user_text = snapshot["last_prepared_user_text"]
+        self._last_output_gate_result = snapshot["last_output_gate_result"]
+        self._identity_clarification_count = snapshot["identity_clarification_count"]
+        self._last_turn_interrupted = snapshot["last_turn_interrupted"]
+        self._consecutive_fragment_count = snapshot["consecutive_fragment_count"]
+        self._last_fragment_text = snapshot["last_fragment_text"]
+        self._interrupted_stage = snapshot["interrupted_stage"]
+        self._interrupted_user_utterance = snapshot["interrupted_user_utterance"]

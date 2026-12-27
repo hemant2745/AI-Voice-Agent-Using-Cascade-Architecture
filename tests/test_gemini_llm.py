@@ -432,7 +432,7 @@ def test_gemini_request_serialization_and_timeout_duration_logging(
         r1, err2, r3 = asyncio.run(exercise())
 
     assert max_concurrent == 1
-    assert call_order == ["first", "slow", "third"]
+    assert call_order == ["first", "slow", "slow", "third"]
     assert r1 == "ok:first"
     assert isinstance(err2, GeminiTimeoutError)
     assert not isinstance(err2, GeminiRateLimitError)

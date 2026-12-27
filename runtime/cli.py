@@ -7,6 +7,7 @@ import asyncio
 import os
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,16 @@ from dotenv import dotenv_values
 
 from audio.microphone import MicrophoneError, format_input_devices
 from config.logger import setup_logging
-from config.settings import BASE_DIR, DEFAULT_ENV_PATH, ConfigurationError, Settings, load_settings
+from config.settings import (
+    BASE_DIR,
+    DEFAULT_ENV_PATH,
+    LLM_DISPLAY_NAMES,
+    STT_DISPLAY_NAMES,
+    TTS_DISPLAY_NAMES,
+    ConfigurationError,
+    Settings,
+    load_settings,
+)
 from engine import (
     DEFAULT_AGENT_ID,
     apply_context_to_settings,
@@ -99,16 +109,38 @@ def _print_header(
     capture_channels: int | None = None,
 ) -> None:
     """Display the Phase 5 terminal banner."""
-    language_label = (
-        "Auto Detection"
-        if settings.sarvam_stt_language == "auto"
-        else settings.sarvam_stt_language
+    stt_id = (getattr(settings, "stt_provider_id", "sarvam") or "sarvam").strip().lower()
+    tts_id = (getattr(settings, "tts_provider_id", "sarvam") or "sarvam").strip().lower()
+    llm_id = (getattr(settings, "primary_llm_provider", "gemini") or "gemini").strip().lower()
+
+    if stt_id == "gnani":
+        raw_lang = getattr(settings, "gnani_stt_language", "hi-IN")
+        stt_model_label = getattr(settings, "gnani_stt_model", "prisma-v3.0")
+        language_label = "Auto Detection" if raw_lang in ("auto", "indic-auto") else raw_lang
+        mode_label = "Streaming PCM"
+    else:
+        stt_model_label = settings.sarvam_stt_model
+        language_label = (
+            "Auto Detection"
+            if settings.sarvam_stt_language == "auto"
+            else settings.sarvam_stt_language
+        )
+        mode_label = (
+            "Code-Mixed Transcription"
+            if settings.sarvam_stt_mode == "codemix"
+            else settings.sarvam_stt_mode
+        )
+
+    llm_model_label = (
+        getattr(settings, "primary_llm_model", "") or settings.gemini_model
     )
-    mode_label = (
-        "Code-Mixed Transcription"
-        if settings.sarvam_stt_mode == "codemix"
-        else settings.sarvam_stt_mode
-    )
+    if tts_id == "gnani":
+        tts_model_label = getattr(settings, "gnani_tts_model", "timbre-v3.0")
+        tts_voice_label = getattr(settings, "gnani_tts_voice", "Shivani")
+    else:
+        tts_model_label = settings.sarvam_tts_model
+        tts_voice_label = settings.sarvam_tts_speaker
+
     rate_label = (
         f"{capture_rate} Hz -> {settings.audio_sample_rate} Hz"
         if capture_rate and capture_rate != settings.audio_sample_rate
@@ -135,17 +167,26 @@ def _print_header(
     print(f"Agent: {settings.agent_name}")
     if agent_mode_label:
         print(f"Agent Mode: {settings.agent_name} — {agent_mode_label}")
-    print(f"STT Provider: {settings.stt_provider} ({settings.sarvam_stt_model})")
-    print(f"LLM Provider: {settings.llm_provider} ({settings.gemini_model})")
+    print(f"STT Provider: {settings.stt_provider} ({stt_model_label})")
+    print(f"LLM Provider: {settings.llm_provider} ({llm_model_label})")
     print(
         f"TTS Provider: {settings.tts_provider} "
-        f"({settings.sarvam_tts_model}, speaker: {settings.sarvam_tts_speaker})"
+        f"({tts_model_label}, speaker: {tts_voice_label})"
     )
+    if llm_id == "gnani":
+        print("LLM Reasoning: " + str(getattr(settings, "gnani_llm_reasoning_effort", "none")))
     print(f"Audio Input: {mic_label}")
     print(f"Sample Rate: {rate_label}")
     print(f"Channels: {channel_label}")
     print(f"Language: {language_label}")
     print(f"Mode: {mode_label}")
+    nc_enabled = bool(getattr(settings, "audio_noise_cancellation_enabled", False))
+    nc_backend = getattr(settings, "audio_noise_cancellation_backend", "webrtc")
+    nc_strength = getattr(settings, "audio_noise_cancellation_strength", "balanced")
+    print(
+        f"Noise Cancellation: {'Enabled' if nc_enabled else 'Disabled'} "
+        f"(backend={nc_backend}, strength={nc_strength})"
+    )
     print(
         f"VAD: {'Enabled' if settings.vad_enabled else 'Disabled'} "
         f"(rms>={settings.vad_rms_threshold:.0f}, silence={settings.vad_silence_duration_ms}ms)"
@@ -210,6 +251,39 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Optional path to an external JSON agent profile file.",
+    )
+    parser.add_argument(
+        "--stt",
+        type=str,
+        default=None,
+        choices=("sarvam", "gnani"),
+        help="Optional STT provider override (sarvam or gnani).",
+    )
+    parser.add_argument(
+        "--llm",
+        type=str,
+        default=None,
+        choices=("gemini", "openai", "anthropic", "gnani", "groq", "openai_compatible"),
+        help="Optional primary LLM provider override.",
+    )
+    parser.add_argument(
+        "--llm-model",
+        type=str,
+        default=None,
+        help="Optional primary LLM model override.",
+    )
+    parser.add_argument(
+        "--tts",
+        type=str,
+        default=None,
+        choices=("sarvam", "gnani"),
+        help="Optional TTS provider override (sarvam or gnani).",
+    )
+    parser.add_argument(
+        "--tts-voice",
+        type=str,
+        default=None,
+        help="Optional TTS speaker/voice override.",
     )
     parser.add_argument(
         "--list-calls",
@@ -314,7 +388,19 @@ def _has_storage_cli_command(args: argparse.Namespace) -> bool:
 
 def _collect_storage_redaction_secrets(env_path: Path) -> tuple[str, ...]:
     """Gather API keys from env and `.env` without mutating `os.environ` or printing secrets."""
-    key_names = ("SARVAM_API_KEY", "GEMINI_API_KEY", "FALLBACK_LLM_API_KEY")
+    key_names = (
+        "SARVAM_API_KEY",
+        "GEMINI_API_KEY",
+        "FALLBACK_LLM_API_KEY",
+        "GNANI_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GROQ_API_KEY",
+        "STT_API_KEY",
+        "PRIMARY_LLM_API_KEY",
+        "TTS_API_KEY",
+        "SUMMARY_LLM_API_KEY",
+    )
     seen: list[str] = []
     for name in key_names:
         val = os.environ.get(name, "").strip()
@@ -451,6 +537,66 @@ async def _run_storage_cli(args: argparse.Namespace) -> int:
         await storage.close()
 
 
+def _apply_cli_provider_overrides(args: argparse.Namespace, settings: Settings) -> Settings:
+    """Apply optional --stt / --llm / --llm-model / --tts / --tts-voice flags cleanly."""
+    updates: dict[str, Any] = {}
+    stt_arg = getattr(args, "stt", None)
+    llm_arg = getattr(args, "llm", None)
+    llm_model_arg = getattr(args, "llm_model", None)
+    tts_arg = getattr(args, "tts", None)
+    tts_voice_arg = getattr(args, "tts_voice", None)
+
+    if stt_arg:
+        stt_id = stt_arg.strip().lower()
+        updates["stt_provider_id"] = stt_id
+        updates["stt_provider"] = STT_DISPLAY_NAMES.get(stt_id, settings.stt_provider)
+
+    if llm_arg:
+        llm_id = llm_arg.strip().lower()
+        updates["primary_llm_provider"] = llm_id
+        updates["llm_provider"] = LLM_DISPLAY_NAMES.get(llm_id, settings.llm_provider)
+        if llm_id == "gnani" and not llm_model_arg:
+            updates["primary_llm_model"] = settings.gnani_llm_model
+        elif llm_id == "gemini" and not llm_model_arg:
+            updates["primary_llm_model"] = settings.gemini_model
+
+    if llm_model_arg:
+        cleaned_model = llm_model_arg.strip()
+        updates["primary_llm_model"] = cleaned_model
+        if (llm_arg or settings.primary_llm_provider) == "gemini":
+            updates["gemini_model"] = cleaned_model
+
+    if tts_arg:
+        tts_id = tts_arg.strip().lower()
+        updates["tts_provider_id"] = tts_id
+        updates["tts_provider"] = TTS_DISPLAY_NAMES.get(tts_id, settings.tts_provider)
+
+    if tts_voice_arg:
+        target_tts = (tts_arg or getattr(settings, "tts_provider_id", "sarvam")).strip().lower()
+        cleaned_voice = tts_voice_arg.strip()
+        if target_tts == "gnani":
+            updates["gnani_tts_voice"] = cleaned_voice
+        else:
+            updates["sarvam_tts_speaker"] = cleaned_voice.lower()
+
+    updated = replace(settings, **updates) if updates else settings
+    missing = updated.missing_api_keys()
+    if missing:
+        joined = ", ".join(missing)
+        raise ConfigurationError(
+            f"Missing required configuration variable(s): {joined}. "
+            "Please configure them in your .env file."
+        )
+    active_llm = (updated.primary_llm_provider or "gemini").strip().lower()
+    active_model = (updated.primary_llm_model or "").strip()
+    if not active_model:
+        raise ConfigurationError(
+            f"Missing model for primary LLM provider '{active_llm}'. "
+            "Pass --llm-model or set PRIMARY_LLM_MODEL in .env."
+        )
+    return updated
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     """Run Sara's Phase 5 two-way real-time voice conversation engine."""
     from runtime.call_loop import run_realtime_stt
@@ -498,17 +644,30 @@ def run(argv: Sequence[str] | None = None) -> int:
         "apply_context_to_settings", apply_context_to_settings
     )
 
+    has_provider_cli_override = any(
+        getattr(args, attr, None)
+        for attr in ("stt", "llm", "llm_model", "tts", "tts_voice")
+    )
+
     early_secrets: tuple[str, ...] = ()
     try:
-        base_settings = load_settings_fn(require_api_keys=True, require_gemini=True)
-        early_secrets = tuple(
-            s
-            for s in (
-                getattr(base_settings, "sarvam_api_key", ""),
-                getattr(base_settings, "gemini_api_key", ""),
-                getattr(base_settings, "fallback_llm_api_key", ""),
+        if has_provider_cli_override:
+            raw_settings = load_settings_fn(require_api_keys=False, require_gemini=False)
+            base_settings = _apply_cli_provider_overrides(args, raw_settings)
+        else:
+            base_settings = load_settings_fn(require_api_keys=True, require_gemini=True)
+        early_secrets = (
+            base_settings.collect_secrets()
+            if hasattr(base_settings, "collect_secrets")
+            else tuple(
+                s
+                for s in (
+                    getattr(base_settings, "sarvam_api_key", ""),
+                    getattr(base_settings, "gemini_api_key", ""),
+                    getattr(base_settings, "fallback_llm_api_key", ""),
+                )
+                if isinstance(s, str) and s.strip()
             )
-            if isinstance(s, str) and s.strip()
         )
         loaded_agent_profile = resolve_profile_fn(
             args,
@@ -520,14 +679,18 @@ def run(argv: Sequence[str] | None = None) -> int:
                 f"'{loaded_agent_profile.profile.agent_id}'."
             )
         settings = loaded_agent_profile.settings
-        run_secrets = tuple(
-            s
-            for s in (
-                getattr(settings, "sarvam_api_key", ""),
-                getattr(settings, "gemini_api_key", ""),
-                getattr(settings, "fallback_llm_api_key", ""),
+        run_secrets = (
+            settings.collect_secrets()
+            if hasattr(settings, "collect_secrets")
+            else tuple(
+                s
+                for s in (
+                    getattr(settings, "sarvam_api_key", ""),
+                    getattr(settings, "gemini_api_key", ""),
+                    getattr(settings, "fallback_llm_api_key", ""),
+                )
+                if isinstance(s, str) and s.strip()
             )
-            if isinstance(s, str) and s.strip()
         )
         early_logger = setup_logging_fn(
             log_level=settings.log_level,
