@@ -38,6 +38,7 @@ COPY prompts /app/prompts
 COPY runtime /app/runtime
 COPY security /app/security
 COPY services /app/services
+COPY storage /app/storage
 COPY telephony /app/telephony
 COPY workflows /app/workflows
 

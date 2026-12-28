@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -181,6 +186,7 @@ def test_deployment_artifacts_and_gitignore_consistency() -> None:
 
     dockerfile_txt = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "uv export --frozen" in dockerfile_txt
+    assert "COPY storage /app/storage" in dockerfile_txt
     assert "--forwarded-allow-ips" in dockerfile_txt
     assert "127.0.0.1,172.16.0.0/12" in dockerfile_txt
 
@@ -296,3 +302,78 @@ async def test_schema_version_compatibility_validation() -> None:
                 alembic_ini_path=REPO_ROOT / "backend" / "alembic.ini",
             )
         assert "secretpass" not in str(exc_info.value)
+
+
+def test_dockerfile_copies_storage_package_and_imports_storage_models(tmp_path: Path) -> None:
+    dockerfile_txt = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerignore_lines = [
+        line.strip()
+        for line in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+    copy_storage_idx = dockerfile_txt.find("COPY storage /app/storage")
+    chown_idx = dockerfile_txt.find("chown -R appuser:appuser /app")
+    assert copy_storage_idx != -1, "Dockerfile must copy the root storage package into /app/storage"
+    assert chown_idx > copy_storage_idx, "COPY storage must happen before chown appuser:appuser"
+    assert "mkdir -p /app/logs /app/storage /app/exports" in dockerfile_txt
+
+    for blocked in ("storage", "storage/", "storage/*", "storage/*.py"):
+        assert blocked not in dockerignore_lines
+    assert "storage/*.db*" in dockerignore_lines
+
+    copied_dirs = re.findall(r"^COPY\s+([A-Za-z0-9_.-]+)\s+/app/\1\s*$", dockerfile_txt, re.MULTILINE)
+    assert "storage" in copied_dirs
+    assert "backend" in copied_dirs
+    assert "runtime" in copied_dirs
+
+    staged_app = tmp_path / "app"
+    staged_app.mkdir(parents=True, exist_ok=True)
+
+    def _ignore_dockerignore(dir_path: str, names: list[str]) -> list[str]:
+        rel_dir = Path(dir_path).relative_to(REPO_ROOT).as_posix()
+        ignored: list[str] = []
+        for name in names:
+            rel_item = f"{rel_dir}/{name}"
+            if name == "__pycache__" or name.endswith((".pyc", ".pyo")):
+                ignored.append(name)
+                continue
+            for pat in dockerignore_lines:
+                if fnmatch.fnmatch(rel_item, pat) or fnmatch.fnmatch(name, pat):
+                    ignored.append(name)
+                    break
+        return ignored
+
+    for pkg in copied_dirs:
+        src = REPO_ROOT / pkg
+        assert src.is_dir(), f"Missing source directory for Dockerfile COPY: {pkg}"
+        shutil.copytree(src, staged_app / pkg, ignore=_ignore_dockerignore)
+
+    for expected_file in ("__init__.py", "models.py", "database.py", "reporting.py"):
+        assert (staged_app / "storage" / expected_file).is_file()
+    assert not (staged_app / "storage" / "call_records.db").exists()
+
+    assert "PYTHONPATH=/app:/app/backend" in dockerfile_txt
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import sys; "
+                "sys.path[:0] = [sys.argv[1], sys.argv[2]]; "
+                "import storage, storage.models, storage.database, storage.reporting; "
+                "assert storage.models.__file__.startswith(sys.argv[1]); "
+                "print('STORAGE_IMPORT_OK')"
+            ),
+            str(staged_app),
+            str(staged_app / "backend"),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"stderr={probe.stderr} stdout={probe.stdout}"
+    assert "STORAGE_IMPORT_OK" in probe.stdout
