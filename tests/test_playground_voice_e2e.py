@@ -460,3 +460,106 @@ def test_playground_full_cascade_ws_streaming_and_single_use_token(tmp_path: Any
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(f"/ws/playground/sessions/{sid}?token={tok}"):
                 pass
+
+
+def test_playground_uses_db_credentials_and_env_vad_without_legacy_env_keys(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import config.settings as config_settings
+
+    for legacy_var in (
+        "SARVAM_API_KEY",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "STT_API_KEY",
+        "TTS_API_KEY",
+        "PRIMARY_LLM_API_KEY",
+        "PRIMARY_LLM_MODEL",
+    ):
+        monkeypatch.delenv(legacy_var, raising=False)
+    monkeypatch.setattr(config_settings, "DEFAULT_ENV_PATH", tmp_path / "nonexistent.env")
+    monkeypatch.setenv("VAD_RMS_THRESHOLD", "235")
+    monkeypatch.setenv("AUDIO_NOISE_CANCELLATION_ENABLED", "false")
+    monkeypatch.setenv("SILENCE_TIMEOUT_SECONDS", "15.0")
+
+    fernet_key = Fernet.generate_key().decode("utf-8")
+    encryptor = CredentialEncryptor(fernet_key)
+    db_file = (tmp_path / "pg_no_env_keys.db").as_posix()
+    asyncio.run(_seed_sqlite(db_file, encryptor))
+
+    settings = BackendSettings(
+        app_env="development",
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        alembic_database_url=f"sqlite+pysqlite:///{db_file}",
+        redis_url="redis://localhost:6379/0",
+        credential_encryption_key=fernet_key,
+        cors_origins="http://localhost:3000",
+        embedded_worker_enabled=False,
+        telephony_enabled=False,
+        playground_enabled=True,
+        playground_max_concurrent_sessions=2,
+        playground_max_session_seconds=120,
+    )
+
+    observed_contexts: list[Any] = []
+
+    def _capture_stt(ctx: Any) -> _MockSTTClient:
+        observed_contexts.append(ctx)
+        return _MockSTTClient()
+
+    app = create_app(custom_settings=settings)
+    with TestClient(app) as client:
+        mgr = PlaygroundSessionManager(
+            settings=settings,
+            encryptor=encryptor,
+            base_settings=None,
+            stt_factory=_capture_stt,
+            tts_factory=lambda _ctx: _MockTTSClient(),
+            llm_router_factory=lambda _ctx, _prompt: _MockLLMRouter(),
+            realtime_pacing=False,
+        )
+        assert mgr._base_settings is None
+        app.state.playground_manager = mgr
+
+        resp = client.post(
+            "/api/v1/playground/sessions",
+            json={
+                "agent_key": "sara_creator_club",
+                "student_data": {
+                    "student_name": "Ananya Iyer",
+                    "phone_number": "9876501234",
+                    "university_name": "Jain Online",
+                    "course_name": "Online MBA",
+                    "creator_club_eligible": True,
+                },
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        created = resp.json()
+        sid = created["session_id"]
+        tok = created["ws_token"]
+
+        with client.websocket_connect(f"/ws/playground/sessions/{sid}?token={tok}") as ws:
+            inbox = _BoundedWSInbox(ws)
+            first_msg = inbox.recv_next(timeout_s=5.0, description="initial ready event")
+            assert first_msg is not None and first_msg.get("text") is not None
+            ready_evt = json.loads(first_msg["text"])
+            assert ready_evt["type"] == "ready"
+
+            events, _ = inbox.collect_until(
+                timeout_s=6.0,
+                description="session_started without ConfigurationError",
+                predicate=lambda evs, _: any(e.get("type") == "session_started" for e in evs),
+            )
+            assert not any(e.get("type") == "error" for e in events)
+            ws.send_json({"type": "stop"})
+
+    assert len(observed_contexts) == 1
+    ctx = observed_contexts[0]
+    assert ctx.settings.resolved_primary_llm_api_key() == "AIzaTestFakeGeminiKey12345"
+    assert ctx.settings.resolved_stt_api_key() == "sarvam_test_stt_key_123"
+    assert ctx.settings.resolved_tts_api_key() == "sarvam_test_tts_key_123"
+    assert ctx.settings.vad_rms_threshold == 235.0
+    assert ctx.settings.audio_noise_cancellation_enabled is False
+    assert ctx.settings.silence_timeout_seconds == 15.0

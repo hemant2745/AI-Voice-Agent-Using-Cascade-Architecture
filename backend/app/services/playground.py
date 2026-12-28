@@ -669,7 +669,10 @@ class PlaygroundSessionManager:
         from services.tts_factory import build_tts_provider
 
         if record.call_context is None:
-            base_settings = self._base_settings or load_settings()
+            base_settings = self._base_settings or load_settings(
+                require_api_keys=False,
+                require_gemini=False,
+            )
             try:
                 record.call_context = build_call_session_context_from_snapshot(
                     session_id=record.session_id,
